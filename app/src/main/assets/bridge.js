@@ -989,29 +989,144 @@
     }
   };
 
+  // ---- Downloads -------------------------------------------------
+  // muse.ai attachments are usually fetched by the page, turned
+  // into a blob: URL, clicked via a temporary <a download>, then
+  // revoked immediately. The native side only learns about it
+  // afterwards (DownloadListener -> evaluateJavascript), by which
+  // time fetch(blobUrl) fails: that was the "Unduhan gagal (fetch)"
+  // bug. So retain every Blob handed to createObjectURL (capped)
+  // and intercept download clicks while the blob is still alive.
+  var blobRegistry = {};   // url -> Blob
+  var blobRegistryOrder = [];
+  function rememberBlob(url, blob) {
+    try {
+      if (!url || !blob) return;
+      if (!blobRegistry[url]) blobRegistryOrder.push(url);
+      blobRegistry[url] = blob;
+      while (blobRegistryOrder.length > 8) {
+        delete blobRegistry[blobRegistryOrder.shift()];
+      }
+    } catch (e) { /* registry is best-effort */ }
+  }
+  try {
+    if (window.URL && URL.createObjectURL && !URL.__musengWrapped) {
+      var origCreate = URL.createObjectURL.bind(URL);
+      var origRevoke = URL.revokeObjectURL
+        ? URL.revokeObjectURL.bind(URL) : null;
+      URL.createObjectURL = function (obj) {
+        var u = origCreate(obj);
+        rememberBlob(u, obj);
+        return u;
+      };
+      if (origRevoke) {
+        URL.revokeObjectURL = function (u) {
+          // Keep our Blob reference: FileReader can still read the
+          // object itself after the URL is revoked.
+          return origRevoke(u);
+        };
+      }
+      URL.__musengWrapped = true;
+    }
+  } catch (e) { /* older WebView: fetch path below still applies */ }
+
+  function sendBlobToNative(blob, filename, mime) {
+    if (!blob || blob.size === 0) {
+      post('download_error', { reason: 'empty' });
+      return;
+    }
+    if (blob.size > 25 * 1024 * 1024) {
+      post('download_error', { reason: 'too_large', size: blob.size });
+      return;
+    }
+    var reader = new FileReader();
+    reader.onload = function () {
+      var dataUrl = String(reader.result || '');
+      var comma = dataUrl.indexOf(',');
+      post('blob_download', {
+        filename: filename || 'unduhan',
+        mime: mime || blob.type || 'application/octet-stream',
+        base64: comma >= 0 ? dataUrl.slice(comma + 1) : ''
+      });
+    };
+    reader.onerror = function () { post('download_error', { reason: 'read' }); };
+    reader.readAsDataURL(blob);
+  }
+
+  function fetchBlobFallback(url, filename, mime) {
+    // XHR as a second path; credentials included so a same-origin
+    // https file URL carries the muse.ai session cookies.
+    try {
+      var xhr = new XMLHttpRequest();
+      xhr.open('GET', url, true);
+      xhr.responseType = 'blob';
+      xhr.withCredentials = true;
+      xhr.onload = function () {
+        if (xhr.status >= 200 && xhr.status < 300 && xhr.response) {
+          sendBlobToNative(xhr.response, filename, mime);
+        } else {
+          post('download_error', { reason: 'http', status: xhr.status });
+        }
+      };
+      xhr.onerror = function () {
+        post('download_error', { reason: 'fetch' });
+      };
+      xhr.send();
+    } catch (e) {
+      post('download_error', { reason: 'fetch' });
+    }
+  }
+
+  function downloadBlobInternal(url, filename, mime) {
+    var retained = blobRegistry[url];
+    if (retained) { sendBlobToNative(retained, filename, mime); return; }
+    try {
+      fetch(url, { credentials: 'include' }).then(function (resp) {
+        if (!resp.ok) throw new Error('http ' + resp.status);
+        return resp.blob();
+      }).then(function (blob) {
+        sendBlobToNative(blob, filename, mime);
+      }).catch(function () {
+        fetchBlobFallback(url, filename, mime);
+      });
+    } catch (e) {
+      fetchBlobFallback(url, filename, mime);
+    }
+  }
+
+  var FILE_EXT_RE = /\.(apk|zip|rar|7z|tar|gz|tgz|pdf|docx?|xlsx?|pptx?|csv|txt|md|json|mp3|wav|ogg|mp4|mov|mkv|webm|png|jpe?g|gif|webp|epub|ics|vcf)(\?|#|$)/i;
+  function interceptDownloadClick(ev) {
+    try {
+      var el = ev.target;
+      var a = (el && el.closest) ? el.closest('a[href]') : null;
+      if (!a) return;
+      var href = a.href || '';
+      var name = a.getAttribute('download');
+      var isBlobOrData = href.indexOf('blob:') === 0
+        || href.indexOf('data:') === 0;
+      var isHttpsFile = href.indexOf('https://') === 0
+        && (name !== null || FILE_EXT_RE.test(href));
+      if (!isBlobOrData && !isHttpsFile) return;
+      // We handle it: letting the WebView navigate renders binary
+      // attachments as garbage text instead of downloading them.
+      ev.preventDefault();
+      ev.stopPropagation();
+      if (isBlobOrData) {
+        downloadBlobInternal(href, name || 'unduhan', '');
+      } else {
+        post('https_download', { url: href, filename: name || '' });
+      }
+    } catch (e) { /* never break page clicks */ }
+  }
+  try {
+    document.addEventListener('click', interceptDownloadClick, true);
+  } catch (e) { /* native DownloadListener remains as fallback */ }
+
   // Download a blob: URL through the native side (chunked base64).
   window.__musengDownloadBlob = function (t, url, filename, mime) {
     if (!tokenOk(t)) return 'UNAUTHORIZED';
     try {
-      fetch(url).then(function (resp) { return resp.blob(); }).then(function (blob) {
-        if (blob.size > 25 * 1024 * 1024) {
-          post('download_error', { reason: 'too_large', size: blob.size });
-          return;
-        }
-        var reader = new FileReader();
-        reader.onload = function () {
-          var dataUrl = String(reader.result || '');
-          var comma = dataUrl.indexOf(',');
-          var b64 = comma >= 0 ? dataUrl.slice(comma + 1) : '';
-          post('blob_download', {
-            filename: filename || 'unduhan',
-            mime: mime || blob.type || 'application/octet-stream',
-            base64: b64
-          });
-        };
-        reader.onerror = function () { post('download_error', { reason: 'read' }); };
-        reader.readAsDataURL(blob);
-      }).catch(function () { post('download_error', { reason: 'fetch' }); });
+      downloadBlobInternal(url, filename, mime);
       return 'STARTED';
     } catch (e) {
       return 'ERR:' + String(e);
@@ -1051,5 +1166,8 @@
                           classifySendLabel: classifySendLabel,
                           findComposer: findComposer,
                           hasPendingApproval: hasPendingApproval,
-                          sameApprovalCard: sameApprovalCard };
+                          sameApprovalCard: sameApprovalCard,
+                          rememberBlob: rememberBlob,
+                          blobRegistry: blobRegistry,
+                          downloadBlobInternal: downloadBlobInternal };
 })();

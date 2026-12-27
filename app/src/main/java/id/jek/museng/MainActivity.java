@@ -1,8 +1,6 @@
 package id.jek.museng;
 
 import android.Manifest;
-import android.app.Activity;
-import android.app.AlertDialog;
 import android.app.DownloadManager;
 import android.app.NotificationChannel;
 import android.app.NotificationManager;
@@ -44,21 +42,36 @@ import android.webkit.WebResourceRequest;
 import android.webkit.WebSettings;
 import android.webkit.WebView;
 import android.webkit.WebViewClient;
-import android.widget.Button;
-import android.widget.CheckBox;
-import android.widget.EditText;
 import android.widget.FrameLayout;
 import android.widget.LinearLayout;
-import android.widget.PopupMenu;
 import android.widget.ImageView;
-import android.widget.ProgressBar;
-import android.widget.SeekBar;
-import android.widget.RadioButton;
 import android.widget.RadioGroup;
-import android.widget.ScrollView;
-import android.widget.Switch;
 import android.widget.TextView;
 import android.widget.Toast;
+
+import androidx.appcompat.app.AlertDialog;
+import androidx.appcompat.app.AppCompatActivity;
+import androidx.appcompat.widget.AppCompatSeekBar;
+import androidx.appcompat.widget.PopupMenu;
+import android.content.res.ColorStateList;
+import androidx.core.view.ViewCompat;
+import androidx.core.view.WindowCompat;
+import androidx.core.view.WindowInsetsCompat;
+import androidx.core.view.WindowInsetsControllerCompat;
+import androidx.recyclerview.widget.LinearLayoutManager;
+import androidx.recyclerview.widget.RecyclerView;
+import androidx.core.widget.NestedScrollView;
+
+import com.google.android.material.button.MaterialButton;
+import com.google.android.material.card.MaterialCardView;
+import com.google.android.material.checkbox.MaterialCheckBox;
+import com.google.android.material.dialog.MaterialAlertDialogBuilder;
+import com.google.android.material.bottomnavigation.BottomNavigationView;
+import com.google.android.material.navigation.NavigationBarView;
+import com.google.android.material.progressindicator.LinearProgressIndicator;
+import com.google.android.material.radiobutton.MaterialRadioButton;
+import com.google.android.material.switchmaterial.SwitchMaterial;
+import com.google.android.material.textfield.TextInputEditText;
 
 import androidx.webkit.ProxyConfig;
 import androidx.webkit.ProxyController;
@@ -94,7 +107,7 @@ import java.util.UUID;
  * via AndroidX WebKit MULTI_PROFILE when the device WebView supports it;
  * otherwise an encrypted cookie-snapshot fallback with one live tab).
  */
-public class MainActivity extends Activity {
+public class MainActivity extends AppCompatActivity {
 
     private static final String HOME_URL = "https://muse.ai/";
     private static final int REQ_FILE_CHOOSER = 1001;
@@ -137,7 +150,8 @@ public class MainActivity extends Activity {
     private FrameLayout rootFrame;
     private FrameLayout webHost;
     private FrameLayout content;
-    private LinearLayout bottomNav;
+    private NavigationBarView bottomNav;
+    private boolean navSyncing;
     private FrameLayout overlayRoot;
     private FrameLayout lockRoot;
 
@@ -155,10 +169,10 @@ public class MainActivity extends Activity {
     // Browser-screen live views (rebuilt per render).
     private TextView browserStatus;
     private TextView autoChip;
-    private ProgressBar progressBar;
+    private LinearProgressIndicator progressBar;
     private LinearLayout broadcastBar;
     private LinearLayout findBar;
-    private EditText findInput;
+    private TextInputEditText findInput;
     private TextView findCount;
 
     private String accountSearch = "";
@@ -270,9 +284,10 @@ public class MainActivity extends Activity {
         root.addView(bottomNav, Ui.matchWrap());
         rootFrame.addView(root, new FrameLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
+        WindowCompat.setDecorFitsSystemWindows(getWindow(), false);
         setContentView(rootFrame);
-        getWindow().setStatusBarColor(pal.bg);
-        getWindow().setNavigationBarColor(pal.surface);
+        applySystemBarInsets(rootLinear);
+        applyBarColors();
 
         locked = store.hasPin();
         if (locked) store.setPinUnlockValidUntil(0);
@@ -469,8 +484,8 @@ public class MainActivity extends Activity {
         }
         if (rootLinear != null) rootLinear.setBackgroundColor(pal.bg);
         if (bottomNav != null) bottomNav.setBackgroundColor(pal.surface);
-        getWindow().setStatusBarColor(pal.bg);
-        getWindow().setNavigationBarColor(pal.surface);
+        applyBarColors();
+        if (bottomNav != null) styleBottomNav(bottomNav);
         render();
     }
 
@@ -699,37 +714,89 @@ public class MainActivity extends Activity {
         }
     }
 
-    private LinearLayout buildBottomNav() {
-        LinearLayout nav = Ui.row(this);
-        nav.setBackgroundColor(pal.surface);
-        nav.setPadding(0, Ui.dp(this, 4), 0, Ui.dp(this, 6));
-        String[] labels = {"Akun", "Tim", "Prompt", "Pengaturan"};
-        Screen[] targets = {Screen.ACCOUNTS, Screen.TEAM, Screen.PROMPTS, Screen.SETTINGS};
-        for (int i = 0; i < labels.length; i++) {
-            final Screen target = targets[i];
-            TextView item = Ui.text(this, labels[i], 13, pal.muted, false);
-            item.setGravity(Gravity.CENTER);
-            item.setPadding(0, Ui.dp(this, 8), 0, Ui.dp(this, 8));
-            item.setTag(target);
-            item.setOnClickListener(v -> { screen = target; render(); });
-            nav.addView(item, new LinearLayout.LayoutParams(0,
-                    ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
-        }
+    private NavigationBarView buildBottomNav() {
+        BottomNavigationView nav = new BottomNavigationView(this);
+        nav.inflateMenu(R.menu.bottom_nav);
+        nav.setLabelVisibilityMode(NavigationBarView.LABEL_VISIBILITY_LABELED);
+        styleBottomNav(nav);
+        nav.setOnItemSelectedListener(item -> {
+            if (navSyncing) return true;
+            int id = item.getItemId();
+            if (id == R.id.nav_accounts) screen = Screen.ACCOUNTS;
+            else if (id == R.id.nav_team) screen = Screen.TEAM;
+            else if (id == R.id.nav_prompts) screen = Screen.PROMPTS;
+            else if (id == R.id.nav_settings) screen = Screen.SETTINGS;
+            else return false;
+            render();
+            return true;
+        });
         return nav;
     }
 
+    private void styleBottomNav(NavigationBarView nav) {
+        nav.setBackgroundColor(pal.surface);
+        int[][] states = {{android.R.attr.state_checked}, {}};
+        ColorStateList colors = new ColorStateList(states,
+                new int[]{pal.accent, pal.muted});
+        nav.setItemIconTintList(colors);
+        nav.setItemTextColor(colors);
+        nav.setItemActiveIndicatorColor(
+                ColorStateList.valueOf(pal.surfaceAlt));
+    }
+
     private void refreshBottomNav() {
-        for (int i = 0; i < bottomNav.getChildCount(); i++) {
-            TextView item = (TextView) bottomNav.getChildAt(i);
-            boolean selected = item.getTag() == screen;
-            item.setTextColor(selected ? pal.accent : pal.muted);
-            item.setTypeface(null, selected
-                    ? android.graphics.Typeface.BOLD : android.graphics.Typeface.NORMAL);
+        if (bottomNav == null) return;
+        styleBottomNav(bottomNav);
+        int id;
+        switch (screen) {
+            case TEAM: id = R.id.nav_team; break;
+            case PROMPTS: id = R.id.nav_prompts; break;
+            case SETTINGS: id = R.id.nav_settings; break;
+            default: id = R.id.nav_accounts; break;
+        }
+        if (bottomNav.getSelectedItemId() != id) {
+            navSyncing = true;
+            bottomNav.setSelectedItemId(id);
+            navSyncing = false;
         }
     }
 
-    private ScrollView scrollPage(LinearLayout column) {
-        ScrollView sv = new ScrollView(this);
+    /**
+     * Edge-to-edge yang benar (targetSdk 35 memaksanya): konten
+     * diberi padding sebesar status bar di atas dan navigation
+     * bar / keyboard di bawah, jadi judul dan bottom nav tidak
+     * pernah bertumpuk jam atau tombol sistem.
+     */
+    private void applySystemBarInsets(View root) {
+        final int baseLeft = root.getPaddingLeft();
+        final int baseTop = root.getPaddingTop();
+        final int baseRight = root.getPaddingRight();
+        final int baseBottom = root.getPaddingBottom();
+        ViewCompat.setOnApplyWindowInsetsListener(root, (v, insets) -> {
+            androidx.core.graphics.Insets bars = insets.getInsets(
+                    WindowInsetsCompat.Type.systemBars()
+                            | WindowInsetsCompat.Type.displayCutout());
+            androidx.core.graphics.Insets ime = insets.getInsets(
+                    WindowInsetsCompat.Type.ime());
+            v.setPadding(baseLeft + bars.left, baseTop + bars.top,
+                    baseRight + bars.right,
+                    baseBottom + Math.max(bars.bottom, ime.bottom));
+            return insets;
+        });
+        ViewCompat.requestApplyInsets(root);
+    }
+
+    private void applyBarColors() {
+        applyBarColors();
+        if (bottomNav != null) styleBottomNav(bottomNav);
+        WindowInsetsControllerCompat controller =
+                WindowCompat.getInsetsController(getWindow(), getWindow().getDecorView());
+        controller.setAppearanceLightStatusBars(!pal.dark);
+        controller.setAppearanceLightNavigationBars(!pal.dark);
+    }
+
+    private NestedScrollView scrollPage(LinearLayout column) {
+        NestedScrollView sv = new NestedScrollView(this);
         sv.setFillViewport(true);
         column.setPadding(Ui.dp(this, 16), Ui.dp(this, 16),
                 Ui.dp(this, 16), Ui.dp(this, 24));
@@ -743,38 +810,78 @@ public class MainActivity extends Activity {
         return t;
     }
 
-    private LinearLayout card() {
-        LinearLayout c = Ui.column(this);
-        c.setBackground(Ui.rounded(pal.surface, pal.border, 14, this));
-        c.setPadding(Ui.dp(this, 14), Ui.dp(this, 12), Ui.dp(this, 14), Ui.dp(this, 12));
+    /** Kartu standar MaterialCardView; addView diteruskan ke
+     *  kolom isi di dalamnya supaya pemanggil tetap sederhana. */
+    private final class CardLayout extends MaterialCardView {
+        private final LinearLayout inner;
+
+        CardLayout() {
+            super(MainActivity.this);
+            setCardBackgroundColor(pal.surface);
+            setStrokeColor(pal.border);
+            setStrokeWidth(Math.max(1, Ui.dp(MainActivity.this, 1)));
+            setRadius(Ui.dp(MainActivity.this, 14));
+            setCardElevation(0);
+            inner = Ui.column(MainActivity.this);
+            inner.setPadding(Ui.dp(MainActivity.this, 14),
+                    Ui.dp(MainActivity.this, 12),
+                    Ui.dp(MainActivity.this, 14),
+                    Ui.dp(MainActivity.this, 12));
+            super.addView(inner, new FrameLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT,
+                    ViewGroup.LayoutParams.WRAP_CONTENT));
+        }
+
+        @Override
+        public void addView(View child) { inner.addView(child); }
+
+        @Override
+        public void addView(View child, ViewGroup.LayoutParams params) {
+            inner.addView(child, params);
+        }
+
+        @Override
+        public void addView(View child, int index,
+                            ViewGroup.LayoutParams params) {
+            inner.addView(child, index, params);
+        }
+    }
+
+    private CardLayout card() {
+        CardLayout c = new CardLayout();
         LinearLayout.LayoutParams lp = Ui.matchWrap();
         lp.bottomMargin = Ui.dp(this, 10);
         c.setLayoutParams(lp);
         return c;
     }
 
-    private Button primaryButton(String label) {
-        Button b = new Button(this);
+    private MaterialButton primaryButton(String label) {
+        MaterialButton b = new MaterialButton(this);
         b.setText(label);
         b.setTextColor(pal.onAccent);
         b.setAllCaps(false);
-        b.setBackground(Ui.rounded(pal.accent, 0, 12, this));
+        b.setBackgroundTintList(ColorStateList.valueOf(pal.accent));
+        b.setCornerRadius(Ui.dp(this, 12));
+        b.setStrokeWidth(0);
         b.setPadding(Ui.dp(this, 16), Ui.dp(this, 10), Ui.dp(this, 16), Ui.dp(this, 10));
         return b;
     }
 
-    private Button ghostButton(String label) {
-        Button b = new Button(this);
+    private MaterialButton ghostButton(String label) {
+        MaterialButton b = new MaterialButton(this);
         b.setText(label);
         b.setTextColor(pal.text);
         b.setAllCaps(false);
-        b.setBackground(Ui.rounded(pal.surfaceAlt, pal.border, 12, this));
+        b.setBackgroundTintList(ColorStateList.valueOf(pal.surfaceAlt));
+        b.setStrokeColor(ColorStateList.valueOf(pal.border));
+        b.setStrokeWidth(Math.max(1, Ui.dp(this, 1)));
+        b.setCornerRadius(Ui.dp(this, 12));
         b.setPadding(Ui.dp(this, 14), Ui.dp(this, 8), Ui.dp(this, 14), Ui.dp(this, 8));
         return b;
     }
 
-    private EditText input(String hint, String value, boolean multiline) {
-        EditText e = new EditText(this);
+    private TextInputEditText input(String hint, String value, boolean multiline) {
+        TextInputEditText e = new TextInputEditText(this);
         e.setHint(hint);
         e.setHintTextColor(pal.muted);
         e.setTextColor(pal.text);
@@ -793,17 +900,14 @@ public class MainActivity extends Activity {
         return e;
     }
 
-    private AlertDialog.Builder dialog(String title) {
-        int theme = pal.dark
-                ? android.R.style.Theme_Material_Dialog_Alert
-                : android.R.style.Theme_Material_Light_Dialog_Alert;
-        return new SafeDialogBuilder(this, theme).setTitle(title);
+    private MaterialAlertDialogBuilder dialog(String title) {
+        return new SafeDialogBuilder(this).setTitle(title);
     }
 
     /** Dialogs must never show on a finishing/destroyed activity
      *  (background threads, stale callbacks) (M12). */
-    private final class SafeDialogBuilder extends AlertDialog.Builder {
-        SafeDialogBuilder(Context ctx, int theme) { super(ctx, theme); }
+    private final class SafeDialogBuilder extends MaterialAlertDialogBuilder {
+        SafeDialogBuilder(Context ctx) { super(ctx); }
 
         @Override
         public AlertDialog show() {
@@ -815,30 +919,30 @@ public class MainActivity extends Activity {
     /** Show a dialog whose positive button validates first and
      *  keeps the dialog open on invalid input (M8): the action
      *  returns true to dismiss, false to stay. */
-    private void showValidatedDialog(AlertDialog.Builder builder,
+    private void showValidatedDialog(MaterialAlertDialogBuilder builder,
                                      java.util.function.BooleanSupplier action) {
         AlertDialog dlg = builder
                 .setPositiveButton(builderPositiveLabel(builder), null)
                 .create();
-        dlg.setOnShowListener(d -> dlg.getButton(AlertDialog.BUTTON_POSITIVE)
+        dlg.setOnShowListener(d -> dlg.getButton(android.content.DialogInterface.BUTTON_POSITIVE)
                 .setOnClickListener(v -> {
                     if (action.getAsBoolean()) dlg.dismiss();
                 }));
         if (!isFinishing() && !isDestroyed()) dlg.show();
     }
 
-    private String builderPositiveLabel(AlertDialog.Builder builder) {
+    private String builderPositiveLabel(MaterialAlertDialogBuilder builder) {
         // The label is stashed by validatedDialog() below.
         Object tag = validatedLabels.get(builder);
         return tag == null ? "Simpan" : String.valueOf(tag);
     }
 
-    private final Map<AlertDialog.Builder, String> validatedLabels =
+    private final Map<MaterialAlertDialogBuilder, String> validatedLabels =
             new java.util.WeakHashMap<>();
 
-    private AlertDialog.Builder validatedDialog(String title,
+    private MaterialAlertDialogBuilder validatedDialog(String title,
                                                 String positiveLabel) {
-        AlertDialog.Builder b = dialog(title);
+        MaterialAlertDialogBuilder b = dialog(title);
         validatedLabels.put(b, positiveLabel);
         return b;
     }
@@ -874,7 +978,7 @@ public class MainActivity extends Activity {
         sub.setGravity(Gravity.CENTER);
         sub.setPadding(0, Ui.dp(this, 8), 0, Ui.dp(this, 20));
         col.addView(sub);
-        EditText pin = input("PIN", "", false);
+        TextInputEditText pin = input("PIN", "", false);
         pin.setInputType(InputType.TYPE_CLASS_NUMBER
                 | InputType.TYPE_NUMBER_VARIATION_PASSWORD);
         pin.setGravity(Gravity.CENTER);
@@ -882,7 +986,7 @@ public class MainActivity extends Activity {
         TextView error = Ui.text(this, "", 13, pal.danger, false);
         error.setGravity(Gravity.CENTER);
         col.addView(error);
-        Button open = primaryButton("Buka");
+        MaterialButton open = primaryButton("Buka");
         open.setLayoutParams(Ui.matchWrap());
         open.setOnClickListener(v -> {
             long waitMs = store.pinLockRemainingMs();
@@ -917,6 +1021,7 @@ public class MainActivity extends Activity {
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT,
                 Gravity.CENTER));
         lockRoot = lock;
+        applySystemBarInsets(lock);
         rootFrame.addView(lock, new FrameLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
         pin.requestFocus();
@@ -994,7 +1099,7 @@ public class MainActivity extends Activity {
         }
 
         if (!store.accounts.isEmpty()) {
-            EditText search = input("Cari nama akun atau catatan…", accountSearch, false);
+            TextInputEditText search = input("Cari nama akun atau catatan…", accountSearch, false);
             search.setSingleLine(true);
             search.addTextChangedListener(new android.text.TextWatcher() {
                 public void beforeTextChanged(CharSequence s, int a, int b, int c) { }
@@ -1010,8 +1115,8 @@ public class MainActivity extends Activity {
                                 render();
                                 // Focus returns to the new search field via tag lookup.
                                 View v = content.findViewWithTag("accountSearch");
-                                if (v instanceof EditText) {
-                                    EditText e = (EditText) v;
+                                if (v instanceof TextInputEditText) {
+                                    TextInputEditText e = (TextInputEditText) v;
                                     e.requestFocus();
                                     e.setSelection(Math.min(sel, e.getText().length()));
                                 }
@@ -1039,7 +1144,7 @@ public class MainActivity extends Activity {
         });
 
         if (store.accounts.isEmpty()) {
-            LinearLayout empty = card();
+            CardLayout empty = card();
             empty.addView(Ui.text(this, "Belum ada akun", 17, pal.text, true));
             TextView steps = Ui.text(this,
                     "1. Tambah akun dengan nama bebas (mis. Muse 1).\n"
@@ -1056,11 +1161,15 @@ public class MainActivity extends Activity {
                     14, pal.muted, false));
         }
 
-        for (Store.Account a : visible) {
-            col.addView(accountCard(a));
+        if (!visible.isEmpty()) {
+            RecyclerView accountList = new RecyclerView(this);
+            accountList.setLayoutManager(new LinearLayoutManager(this));
+            accountList.setNestedScrollingEnabled(false);
+            accountList.setAdapter(new AccountAdapter(visible));
+            col.addView(accountList, Ui.matchWrap());
         }
 
-        Button add = primaryButton("+  Tambah Akun");
+        MaterialButton add = primaryButton("+  Tambah Akun");
         add.setLayoutParams(Ui.matchWrap());
         add.setOnClickListener(v -> showAccountDialog(null));
         col.addView(add);
@@ -1068,8 +1177,39 @@ public class MainActivity extends Activity {
         return scrollPage(col);
     }
 
+    /** Daftar akun: RecyclerView standar, kartu dibangun accountCard(). */
+    private final class AccountAdapter
+            extends RecyclerView.Adapter<AccountAdapter.Holder> {
+        private final List<Store.Account> items;
+
+        AccountAdapter(List<Store.Account> items) { this.items = items; }
+
+        final class Holder extends RecyclerView.ViewHolder {
+            Holder(View itemView) { super(itemView); }
+        }
+
+        @Override
+        public Holder onCreateViewHolder(ViewGroup parent, int viewType) {
+            FrameLayout host = new FrameLayout(MainActivity.this);
+            host.setLayoutParams(new RecyclerView.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT,
+                    ViewGroup.LayoutParams.WRAP_CONTENT));
+            return new Holder(host);
+        }
+
+        @Override
+        public void onBindViewHolder(Holder holder, int position) {
+            FrameLayout host = (FrameLayout) holder.itemView;
+            host.removeAllViews();
+            host.addView(accountCard(items.get(position)));
+        }
+
+        @Override
+        public int getItemCount() { return items.size(); }
+    }
+
     private View accountCard(Store.Account a) {
-        LinearLayout c = card();
+        CardLayout c = card();
         LinearLayout row = Ui.row(this);
         row.addView(Ui.avatar(this, a.name, a.color, 46));
 
@@ -1192,8 +1332,8 @@ public class MainActivity extends Activity {
                 }));
         RadioGroup approveMode = new RadioGroup(this);
         approveMode.setOrientation(RadioGroup.HORIZONTAL);
-        RadioButton once = radio("Izinkan sekali", !"always".equals(a.autoApproveMode));
-        RadioButton always = radio("Selalu izinkan", "always".equals(a.autoApproveMode));
+        MaterialRadioButton once = radio("Izinkan sekali", !"always".equals(a.autoApproveMode));
+        MaterialRadioButton always = radio("Selalu izinkan", "always".equals(a.autoApproveMode));
         approveMode.addView(once);
         approveMode.addView(always);
         once.setOnClickListener(v -> { a.autoApproveMode = "once"; store.saveAccounts(); });
@@ -1215,10 +1355,10 @@ public class MainActivity extends Activity {
                 12, pal.muted, false);
         col.addView(choiceDesc);
         RadioGroup choiceMode = new RadioGroup(this);
-        RadioButton choiceOff = radio("Mati", "off".equals(a.autoChoiceMode));
-        RadioButton choiceSafe = radio("Aman — hanya opsi yang jelas melanjutkan (disarankan)",
+        MaterialRadioButton choiceOff = radio("Mati", "off".equals(a.autoChoiceMode));
+        MaterialRadioButton choiceSafe = radio("Aman — hanya opsi yang jelas melanjutkan (disarankan)",
                 "safe".equals(a.autoChoiceMode));
-        RadioButton choiceAgg = radio("Agresif — kalau ragu, pilih opsi pertama",
+        MaterialRadioButton choiceAgg = radio("Agresif — kalau ragu, pilih opsi pertama",
                 "aggressive".equals(a.autoChoiceMode));
         choiceMode.addView(choiceOff);
         choiceMode.addView(choiceSafe);
@@ -1250,7 +1390,7 @@ public class MainActivity extends Activity {
                     updateKeepAwake();
                 }));
 
-        ScrollView sv = new ScrollView(this);
+        NestedScrollView sv = new NestedScrollView(this);
         sv.addView(col);
         dialog("Otomasi — " + a.name)
                 .setView(sv)
@@ -1274,9 +1414,9 @@ public class MainActivity extends Activity {
         boolean isNew = existing == null;
         LinearLayout col = Ui.column(this);
         col.setPadding(Ui.dp(this, 20), Ui.dp(this, 8), Ui.dp(this, 20), 0);
-        EditText name = input("Nama akun, mis. Muse 1",
+        TextInputEditText name = input("Nama akun, mis. Muse 1",
                 isNew ? "" : existing.name, false);
-        EditText note = input("Catatan / role (opsional), mis. Coding",
+        TextInputEditText note = input("Catatan / role (opsional), mis. Coding",
                 isNew ? "" : existing.note, false);
         col.addView(name);
         col.addView(note);
@@ -1473,7 +1613,7 @@ public class MainActivity extends Activity {
         col.addView(sub);
 
         for (Store.Prompt p : store.prompts) {
-            LinearLayout c = card();
+            CardLayout c = card();
             LinearLayout row = Ui.row(this);
             LinearLayout texts = Ui.column(this);
             texts.addView(Ui.text(this, p.title, 16, pal.text, true));
@@ -1511,12 +1651,12 @@ public class MainActivity extends Activity {
             col.addView(c);
         }
 
-        Button add = primaryButton("+  Tambah Prompt");
+        MaterialButton add = primaryButton("+  Tambah Prompt");
         add.setLayoutParams(Ui.matchWrap());
         add.setOnClickListener(v -> showPromptDialog(null));
         col.addView(add);
         col.addView(Ui.spacer(this, 10));
-        Button broadcast = ghostButton("Broadcast prompt ke beberapa akun");
+        MaterialButton broadcast = ghostButton("Broadcast prompt ke beberapa akun");
         broadcast.setLayoutParams(Ui.matchWrap());
         broadcast.setOnClickListener(v -> showBroadcastDialog(""));
         col.addView(broadcast);
@@ -1541,8 +1681,8 @@ public class MainActivity extends Activity {
     private void showPromptDialog(Store.Prompt existing) {
         LinearLayout col = Ui.column(this);
         col.setPadding(Ui.dp(this, 20), Ui.dp(this, 8), Ui.dp(this, 20), 0);
-        EditText title = input("Judul prompt", existing == null ? "" : existing.title, false);
-        EditText body = input("Isi prompt", existing == null ? "" : existing.body, true);
+        TextInputEditText title = input("Judul prompt", existing == null ? "" : existing.title, false);
+        TextInputEditText body = input("Isi prompt", existing == null ? "" : existing.body, true);
         col.addView(title);
         col.addView(body);
         showValidatedDialog(validatedDialog(
@@ -1592,17 +1732,17 @@ public class MainActivity extends Activity {
                         + "Di tiap akun kamu menekan Kirim sendiri, lalu ketuk Berikutnya.",
                 13, pal.muted, false));
         col.addView(Ui.spacer(this, 10));
-        EditText body = input("Isi prompt broadcast", prefill, true);
+        TextInputEditText body = input("Isi prompt broadcast", prefill, true);
         col.addView(body);
-        List<CheckBox> boxes = new ArrayList<>();
+        List<MaterialCheckBox> boxes = new ArrayList<>();
         for (Store.Account a : store.accounts) {
-            CheckBox cb = checkBox(a.name + "  ·  " + statusText(a),
+            MaterialCheckBox cb = checkBox(a.name + "  ·  " + statusText(a),
                     "authenticated".equals(a.authState));
             cb.setTag(a.id);
             boxes.add(cb);
             col.addView(cb);
         }
-        ScrollView sv = new ScrollView(this);
+        NestedScrollView sv = new NestedScrollView(this);
         sv.addView(col);
         showValidatedDialog(validatedDialog("Broadcast Prompt", "Mulai")
                 .setView(sv)
@@ -1614,7 +1754,7 @@ public class MainActivity extends Activity {
             String text = body.getText().toString().trim();
             if (text.isEmpty()) { toast("Isi prompt dulu"); return false; }
             List<String> chosenIds = new ArrayList<>();
-            for (CheckBox cb : boxes) {
+            for (MaterialCheckBox cb : boxes) {
                 if (cb.isChecked()) chosenIds.add((String) cb.getTag());
             }
             if (chosenIds.isEmpty()) {
@@ -1654,7 +1794,7 @@ public class MainActivity extends Activity {
 
     /**
      * Custom toggle pill instead of the framework Switch: on some OEM
-     * skins the stock Switch inside a dialog ScrollView does not repaint
+     * skins the stock Switch inside a dialog NestedScrollView does not repaint
      * its state, so it looks stuck ON until the menu is closed. The whole
      * row is tappable and the pill repaints immediately with our colors.
      */
@@ -1670,35 +1810,35 @@ public class MainActivity extends Activity {
             texts.addView(d);
         }
         row.addView(texts, Ui.weight());
+        SwitchMaterial sw = new SwitchMaterial(this);
+        sw.setChecked(checked);
+        sw.setContentDescription(title);
+        int[][] states = {{android.R.attr.state_checked}, {}};
+        sw.setThumbTintList(new ColorStateList(states,
+                new int[]{pal.accent, pal.muted}));
+        sw.setTrackTintList(new ColorStateList(states,
+                new int[]{pal.surfaceAlt, pal.surfaceAlt}));
         final boolean[] state = {checked};
-        TextView pill = Ui.text(this, checked ? "ON" : "OFF", 12,
-                checked ? pal.onAccent : pal.muted, true);
-        pill.setGravity(Gravity.CENTER);
-        pill.setMinWidth(Ui.dp(this, 58));
-        pill.setPadding(Ui.dp(this, 12), Ui.dp(this, 7),
-                Ui.dp(this, 12), Ui.dp(this, 7));
-        Runnable paint = () -> {
-            pill.setText(state[0] ? "ON" : "OFF");
-            pill.setTextColor(state[0] ? pal.onAccent : pal.muted);
-            pill.setBackground(Ui.rounded(
-                    state[0] ? pal.accent : pal.surfaceAlt, pal.border, 20, this));
-            pill.invalidate();
-            row.invalidate();
-        };
-        paint.run();
-        row.addView(pill);
-        row.setClickable(true);
-        row.setFocusable(true);
-        row.setOnClickListener(v -> {
+        Runnable apply = () -> {
             state[0] = !state[0];
-            paint.run();
+            sw.setChecked(state[0]);
+            onChange.accept(state[0]);
+        };
+        sw.setOnClickListener(v -> {
+            // Click already toggled the switch; sync state from it.
+            state[0] = sw.isChecked();
             onChange.accept(state[0]);
         });
+        row.addView(sw);
+        row.setClickable(true);
+        row.setFocusable(true);
+        row.setContentDescription(title);
+        row.setOnClickListener(v -> apply.run());
         return row;
     }
 
-    private RadioButton radio(String label, boolean checked) {
-        RadioButton r = new RadioButton(this) {
+    private MaterialRadioButton radio(String label, boolean checked) {
+        MaterialRadioButton r = new MaterialRadioButton(this) {
             @Override
             public void setChecked(boolean value) {
                 super.setChecked(value);
@@ -1715,8 +1855,8 @@ public class MainActivity extends Activity {
     }
 
 
-    private CheckBox checkBox(String label, boolean checked) {
-        CheckBox cb = new CheckBox(this) {
+    private MaterialCheckBox checkBox(String label, boolean checked) {
+        MaterialCheckBox cb = new MaterialCheckBox(this) {
             @Override
             public void setChecked(boolean value) {
                 super.setChecked(value);
@@ -1738,7 +1878,7 @@ public class MainActivity extends Activity {
 
         // --- Automation defaults (per-account settings live on each account) ---
         col.addView(sectionTitle("OTOMASI — DEFAULT AKUN BARU"));
-        LinearLayout autoCard = card();
+        CardLayout autoCard = card();
         TextView autoNote = Ui.text(this,
                 "Otomasi diatur per akun lewat menu ⋮ tiap akun atau chip ⚡ di tab akun. "
                         + "Pengaturan di sini hanya jadi default untuk akun yang baru ditambah, "
@@ -1754,9 +1894,9 @@ public class MainActivity extends Activity {
                 }));
         if (store.autoApprove()) {
             RadioGroup modeGroup = new RadioGroup(this);
-            RadioButton once = radio("Izinkan sekali saja (disarankan)",
+            MaterialRadioButton once = radio("Izinkan sekali saja (disarankan)",
                     !"always".equals(store.autoApproveMode()));
-            RadioButton always = radio("Selalu izinkan",
+            MaterialRadioButton always = radio("Selalu izinkan",
                     "always".equals(store.autoApproveMode()));
             modeGroup.addView(once);
             modeGroup.addView(always);
@@ -1783,10 +1923,10 @@ public class MainActivity extends Activity {
         choiceDefaultTitle.setPadding(0, Ui.dp(this, 10), 0, 0);
         autoCard.addView(choiceDefaultTitle);
         RadioGroup choiceDefault = new RadioGroup(this);
-        RadioButton cdOff = radio("Mati", "off".equals(store.defaultAutoChoiceMode()));
-        RadioButton cdSafe = radio("Aman — hanya opsi yang jelas melanjutkan",
+        MaterialRadioButton cdOff = radio("Mati", "off".equals(store.defaultAutoChoiceMode()));
+        MaterialRadioButton cdSafe = radio("Aman — hanya opsi yang jelas melanjutkan",
                 "safe".equals(store.defaultAutoChoiceMode()));
-        RadioButton cdAgg = radio("Agresif — kalau ragu, pilih opsi pertama",
+        MaterialRadioButton cdAgg = radio("Agresif — kalau ragu, pilih opsi pertama",
                 "aggressive".equals(store.defaultAutoChoiceMode()));
         choiceDefault.addView(cdOff);
         choiceDefault.addView(cdSafe);
@@ -1801,7 +1941,7 @@ public class MainActivity extends Activity {
         autoCard.addView(switchRow("Default auto-retry saat error",
                 "Tekan Coba lagi saat koneksi/error, maks 3x.",
                 store.defaultAutoRetry(), v -> store.setDefaultAutoRetry(v)));
-        Button applyAll = primaryButton("Terapkan default ke semua akun");
+        MaterialButton applyAll = primaryButton("Terapkan default ke semua akun");
         applyAll.setLayoutParams(Ui.matchWrap());
         applyAll.setOnClickListener(v -> {
             dialog("Terapkan ke semua akun?")
@@ -1825,7 +1965,7 @@ public class MainActivity extends Activity {
                         + store.counter("autoContinueCount") + "x · retry "
                         + store.counter("autoRetryCount") + "x",
                 13, pal.muted, false), Ui.weight());
-        Button reset = ghostButton("Reset");
+        MaterialButton reset = ghostButton("Reset");
         reset.setOnClickListener(v -> { store.resetCounters(); render(); });
         countRow.addView(reset);
         autoCard.addView(countRow);
@@ -1833,11 +1973,11 @@ public class MainActivity extends Activity {
 
         // --- Links ---
         col.addView(sectionTitle("LINK DI DALAM CHAT"));
-        LinearLayout linkCard = card();
+        CardLayout linkCard = card();
         RadioGroup linkGroup = new RadioGroup(this);
-        RadioButton inBrowser = radio("Buka link luar di browser HP (disarankan)",
+        MaterialRadioButton inBrowser = radio("Buka link luar di browser HP (disarankan)",
                 !"inside".equals(store.externalLinkMode()));
-        RadioButton inApp = radio("Buka link luar sebagai tab di dalam app",
+        MaterialRadioButton inApp = radio("Buka link luar sebagai tab di dalam app",
                 "inside".equals(store.externalLinkMode()));
         linkGroup.addView(inBrowser);
         linkGroup.addView(inApp);
@@ -1856,7 +1996,7 @@ public class MainActivity extends Activity {
 
         // --- Tabs & notifications ---
         col.addView(sectionTitle("TAB & NOTIFIKASI"));
-        LinearLayout tabCard = card();
+        CardLayout tabCard = card();
         LinearLayout warmRow = Ui.row(this);
         LinearLayout warmTexts = Ui.column(this);
         warmTexts.addView(Ui.text(this, "Tab akun aktif di latar", 15, pal.text, false));
@@ -1865,10 +2005,10 @@ public class MainActivity extends Activity {
                         + "3 pas untuk HP 3-4 GB.",
                 12, pal.muted, false));
         warmRow.addView(warmTexts, Ui.weight());
-        Button minus = ghostButton("−");
+        MaterialButton minus = ghostButton("−");
         TextView warmVal = Ui.text(this, String.valueOf(effectiveMaxWarm()), 16, pal.text, true);
         warmVal.setPadding(Ui.dp(this, 10), 0, Ui.dp(this, 10), 0);
-        Button plus = ghostButton("+");
+        MaterialButton plus = ghostButton("+");
         minus.setOnClickListener(v -> {
             store.setMaxWarmTabs(Math.max(1, store.maxWarmTabs() - 1));
             evictWarmTabs();
@@ -1885,7 +2025,7 @@ public class MainActivity extends Activity {
         if (Build.VERSION.SDK_INT >= 33
                 && checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS)
                         != PackageManager.PERMISSION_GRANTED) {
-            Button notifBtn = ghostButton("Izinkan notifikasi");
+            MaterialButton notifBtn = ghostButton("Izinkan notifikasi");
             notifBtn.setOnClickListener(v -> requestNotificationPermission());
             tabCard.addView(notifBtn);
         }
@@ -1899,7 +2039,7 @@ public class MainActivity extends Activity {
 
         // --- Appearance: 5 theme presets + wallpaper with transparency ---
         col.addView(sectionTitle("TEMA & WALLPAPER"));
-        LinearLayout lookCard = card();
+        CardLayout lookCard = card();
         TextView themeTitle = Ui.text(this, "Tema (5 pilihan)", 15, pal.text, false);
         lookCard.addView(themeTitle);
         LinearLayout swatches = Ui.row(this);
@@ -1937,7 +2077,7 @@ public class MainActivity extends Activity {
 
         LinearLayout wallpaperBtns = Ui.row(this);
         wallpaperBtns.setPadding(0, Ui.dp(this, 8), 0, 0);
-        Button pickWallpaper = ghostButton(
+        MaterialButton pickWallpaper = ghostButton(
                 wallpaperFile().exists() ? "Ganti wallpaper galeri" : "Impor wallpaper galeri");
         pickWallpaper.setOnClickListener(v -> {
             Intent intent = new Intent(Intent.ACTION_OPEN_DOCUMENT);
@@ -1951,7 +2091,7 @@ public class MainActivity extends Activity {
         });
         wallpaperBtns.addView(pickWallpaper, Ui.weight());
         if (wallpaperFile().exists()) {
-            Button removeWallpaper = ghostButton("Hapus");
+            MaterialButton removeWallpaper = ghostButton("Hapus");
             removeWallpaper.setOnClickListener(v -> {
                 wallpaperFile().delete();
                 applyAppearance();
@@ -1965,17 +2105,17 @@ public class MainActivity extends Activity {
                 13, pal.muted, false);
         alphaLabel.setPadding(0, Ui.dp(this, 12), 0, 0);
         lookCard.addView(alphaLabel);
-        SeekBar alphaBar = new SeekBar(this);
+        AppCompatSeekBar alphaBar = new AppCompatSeekBar(this);
         alphaBar.setMin(40);
         alphaBar.setMax(100);
         alphaBar.setProgress(store.wallpaperAlpha());
-        alphaBar.setOnSeekBarChangeListener(new SeekBar.OnSeekBarChangeListener() {
-            public void onProgressChanged(SeekBar bar, int progress, boolean fromUser) {
+        alphaBar.setOnSeekBarChangeListener(new android.widget.SeekBar.OnSeekBarChangeListener() {
+            public void onProgressChanged(android.widget.SeekBar bar, int progress, boolean fromUser) {
                 alphaLabel.setText("Transparansi UI di atas wallpaper: "
                         + progress + "% pekat");
             }
-            public void onStartTrackingTouch(SeekBar bar) { }
-            public void onStopTrackingTouch(SeekBar bar) {
+            public void onStartTrackingTouch(android.widget.SeekBar bar) { }
+            public void onStopTrackingTouch(android.widget.SeekBar bar) {
                 store.setWallpaperAlpha(bar.getProgress());
                 applyAppearance();
             }
@@ -1988,7 +2128,7 @@ public class MainActivity extends Activity {
 
         // --- Floating session ---
         col.addView(sectionTitle("SESI MENGAMBANG"));
-        LinearLayout floatCard = card();
+        CardLayout floatCard = card();
         boolean overlayOk = android.provider.Settings.canDrawOverlays(this);
         floatCard.addView(Ui.text(this,
                 overlayOk
@@ -2002,7 +2142,7 @@ public class MainActivity extends Activity {
         floatDesc.setPadding(0, Ui.dp(this, 4), 0, Ui.dp(this, 10));
         floatCard.addView(floatDesc);
         LinearLayout floatBtns = Ui.row(this);
-        Button floatStart = primaryButton("Aktifkan bubble");
+        MaterialButton floatStart = primaryButton("Aktifkan bubble");
         floatStart.setOnClickListener(v -> {
             if (!android.provider.Settings.canDrawOverlays(this)) {
                 requestOverlayPermission();
@@ -2011,7 +2151,7 @@ public class MainActivity extends Activity {
             }
         });
         floatBtns.addView(floatStart, Ui.weight());
-        Button floatStop = ghostButton("Matikan");
+        MaterialButton floatStop = ghostButton("Matikan");
         floatStop.setOnClickListener(v -> {
             Intent stop = new Intent(this, FloatingService.class);
             stop.setAction(FloatingService.ACTION_STOP);
@@ -2021,7 +2161,7 @@ public class MainActivity extends Activity {
         floatBtns.addView(floatStop);
         floatCard.addView(floatBtns);
         if (!overlayOk) {
-            Button overlayBtn = ghostButton("Beri izin overlay");
+            MaterialButton overlayBtn = ghostButton("Beri izin overlay");
             overlayBtn.setLayoutParams(Ui.matchWrap());
             overlayBtn.setOnClickListener(v -> requestOverlayPermission());
             floatCard.addView(Ui.spacer(this, 8));
@@ -2043,7 +2183,7 @@ public class MainActivity extends Activity {
                     && pm.isIgnoringBatteryOptimizations(getPackageName());
         } catch (Throwable ignored) { }
         if (!batteryExempt) {
-            Button batteryBtn = ghostButton("Izinkan jalan di latar (baterai)");
+            MaterialButton batteryBtn = ghostButton("Izinkan jalan di latar (baterai)");
             batteryBtn.setLayoutParams(Ui.matchWrap());
             batteryBtn.setOnClickListener(v -> {
                 try {
@@ -2068,7 +2208,7 @@ public class MainActivity extends Activity {
 
         // --- Network: proxy, VPN/IP, Shizuku, update ---
         col.addView(sectionTitle("JARINGAN, SHIZUKU & UPDATE"));
-        LinearLayout netCard = card();
+        CardLayout netCard = card();
         TextView netStatus = Ui.text(this, vpnStatusText(), 14, pal.text, false);
         netCard.addView(netStatus);
         TextView ipStatus = Ui.text(this,
@@ -2078,13 +2218,13 @@ public class MainActivity extends Activity {
         ipStatus.setPadding(0, Ui.dp(this, 4), 0, Ui.dp(this, 10));
         netCard.addView(ipStatus);
         LinearLayout netBtns = Ui.row(this);
-        Button checkIp = ghostButton("Cek IP keluar");
+        MaterialButton checkIp = ghostButton("Cek IP keluar");
         checkIp.setOnClickListener(v -> {
             ipStatus.setText("Mengecek IP…");
             checkPublicIp(ipStatus);
         });
         netBtns.addView(checkIp, Ui.weight());
-        Button globalProxy = ghostButton("Proxy semua akun");
+        MaterialButton globalProxy = ghostButton("Proxy semua akun");
         globalProxy.setOnClickListener(v -> showProxyDialog(null));
         netBtns.addView(globalProxy, Ui.weight());
         netCard.addView(netBtns);
@@ -2101,7 +2241,7 @@ public class MainActivity extends Activity {
                 : Shell.shizukuRunning() ? "Shizuku jalan, izin belum diberikan"
                 : "Shizuku belum jalan (opsional)";
         shizukuRow.addView(Ui.text(this, shizukuState, 14, pal.text, false), Ui.weight());
-        Button shizukuBtn = ghostButton("Minta izin");
+        MaterialButton shizukuBtn = ghostButton("Minta izin");
         shizukuBtn.setOnClickListener(v -> {
             if (Shell.shizukuReady()) {
                 toast("Izin Shizuku sudah diberikan");
@@ -2120,7 +2260,7 @@ public class MainActivity extends Activity {
         });
         shizukuRow.addView(shizukuBtn);
         netCard.addView(shizukuRow);
-        Button shizukuSetup = ghostButton("Siapkan izin via Shizuku");
+        MaterialButton shizukuSetup = ghostButton("Siapkan izin via Shizuku");
         shizukuSetup.setLayoutParams(Ui.matchWrap());
         shizukuSetup.setOnClickListener(v -> setupViaShizuku());
         netCard.addView(Ui.spacer(this, 8));
@@ -2136,9 +2276,9 @@ public class MainActivity extends Activity {
 
         LinearLayout updateRow = Ui.row(this);
         updateRow.setPadding(0, Ui.dp(this, 14), 0, 0);
-        updateRow.addView(Ui.text(this, "Versi terpasang: 3.2.3", 14, pal.text, false),
+        updateRow.addView(Ui.text(this, "Versi terpasang: 4.0.1", 14, pal.text, false),
                 Ui.weight());
-        Button updateBtn = ghostButton("Cek update");
+        MaterialButton updateBtn = ghostButton("Cek update");
         updateBtn.setOnClickListener(v -> checkForUpdate());
         updateRow.addView(updateBtn);
         netCard.addView(updateRow);
@@ -2151,14 +2291,14 @@ public class MainActivity extends Activity {
         col.addView(netCard);
 
         col.addView(sectionTitle("KEAMANAN"));
-        LinearLayout securityCard = card();
+        CardLayout securityCard = card();
 
         LinearLayout pinRow = Ui.row(this);
         pinRow.setPadding(0, Ui.dp(this, 8), 0, Ui.dp(this, 4));
         pinRow.addView(Ui.text(this,
                 store.hasPin() ? "PIN kunci app: aktif" : "PIN kunci app: belum diatur",
                 15, pal.text, false), Ui.weight());
-        Button pinBtn = ghostButton(store.hasPin() ? "Ubah / Hapus" : "Atur PIN");
+        MaterialButton pinBtn = ghostButton(store.hasPin() ? "Ubah / Hapus" : "Atur PIN");
         pinBtn.setOnClickListener(v -> showPinDialog());
         pinRow.addView(pinBtn);
         securityCard.addView(pinRow);
@@ -2177,7 +2317,7 @@ public class MainActivity extends Activity {
 
         // --- Storage & backup ---
         col.addView(sectionTitle("PENYIMPANAN & BACKUP"));
-        LinearLayout storageCard = card();
+        CardLayout storageCard = card();
         TextView storageInfo = Ui.text(this, "Menghitung ukuran cache…", 13, pal.muted, false);
         storageCard.addView(storageInfo);
         new Thread(() -> {
@@ -2194,7 +2334,7 @@ public class MainActivity extends Activity {
         }).start();
         LinearLayout storageBtns = Ui.row(this);
         storageBtns.setPadding(0, Ui.dp(this, 10), 0, 0);
-        Button clearCache = ghostButton("Bersihkan cache");
+        MaterialButton clearCache = ghostButton("Bersihkan cache");
         clearCache.setOnClickListener(v -> {
             for (WebView wv : pool.values()) {
                 try { wv.clearCache(true); } catch (Throwable ignored) { }
@@ -2213,7 +2353,7 @@ public class MainActivity extends Activity {
         storageCard.addView(storageBtns);
         col.addView(storageCard);
 
-        LinearLayout backupCard = card();
+        CardLayout backupCard = card();
         backupCard.addView(Ui.text(this,
                 "Backup berisi daftar akun, prompt, otomasi, proxy, tema, dan "
                         + "data Ruang Tim. Cookie/sesi login tidak ikut: cookie per "
@@ -2223,7 +2363,7 @@ public class MainActivity extends Activity {
                 13, pal.muted, false));
         LinearLayout backupBtns = Ui.row(this);
         backupBtns.setPadding(0, Ui.dp(this, 10), 0, 0);
-        Button exportBtn = ghostButton("Ekspor backup");
+        MaterialButton exportBtn = ghostButton("Ekspor backup");
         exportBtn.setOnClickListener(v -> {
             Intent intent = new Intent(Intent.ACTION_CREATE_DOCUMENT);
             intent.addCategory(Intent.CATEGORY_OPENABLE);
@@ -2235,7 +2375,7 @@ public class MainActivity extends Activity {
                 toast("Tidak ada aplikasi file untuk menyimpan backup");
             }
         });
-        Button importBtn = ghostButton("Impor backup");
+        MaterialButton importBtn = ghostButton("Impor backup");
         importBtn.setOnClickListener(v -> {
             Intent intent = new Intent(Intent.ACTION_OPEN_DOCUMENT);
             intent.addCategory(Intent.CATEGORY_OPENABLE);
@@ -2255,7 +2395,7 @@ public class MainActivity extends Activity {
         col.addView(backupCard);
 
         TextView about = Ui.text(this,
-                "My Muses v3.2.3 · "
+                "My Muses v4.0.1 · "
                         + (multiProfile ? "isolasi MULTI_PROFILE aktif"
                                         : "mode kompatibilitas cookie terenkripsi")
                         + "\nApp ini membuka muse.ai di WebView per akun; "
@@ -2274,17 +2414,17 @@ public class MainActivity extends Activity {
     private void showPinDialog() {
         LinearLayout col = Ui.column(this);
         col.setPadding(Ui.dp(this, 20), Ui.dp(this, 8), Ui.dp(this, 20), 0);
-        EditText pinOld = input("PIN lama", "", false);
-        EditText pin1 = input("PIN baru (6-8 digit)", "", false);
-        EditText pin2 = input("Ulangi PIN baru", "", false);
-        for (EditText e : new EditText[]{pinOld, pin1, pin2}) {
+        TextInputEditText pinOld = input("PIN lama", "", false);
+        TextInputEditText pin1 = input("PIN baru (6-8 digit)", "", false);
+        TextInputEditText pin2 = input("Ulangi PIN baru", "", false);
+        for (TextInputEditText e : new TextInputEditText[]{pinOld, pin1, pin2}) {
             e.setInputType(InputType.TYPE_CLASS_NUMBER
                     | InputType.TYPE_NUMBER_VARIATION_PASSWORD);
         }
         if (store.hasPin()) col.addView(pinOld);
         col.addView(pin1);
         col.addView(pin2);
-        AlertDialog.Builder b = validatedDialog(
+        MaterialAlertDialogBuilder b = validatedDialog(
                         store.hasPin() ? "Ubah PIN" : "Atur PIN", "Simpan")
                 .setView(col)
                 .setNegativeButton("Batal", null);
@@ -2293,7 +2433,7 @@ public class MainActivity extends Activity {
         }
         AlertDialog dlg = b.setPositiveButton("Simpan", null).create();
         dlg.setOnShowListener(d -> {
-            dlg.getButton(AlertDialog.BUTTON_POSITIVE)
+            dlg.getButton(android.content.DialogInterface.BUTTON_POSITIVE)
                     .setOnClickListener(v -> {
                         if (store.hasPin() && !store.checkPin(
                                 pinOld.getText().toString())) {
@@ -2474,14 +2614,14 @@ public class MainActivity extends Activity {
         RadioGroup schemeGroup = new RadioGroup(this);
         schemeGroup.setOrientation(RadioGroup.HORIZONTAL);
         String currentScheme = global ? store.globalProxyScheme() : account.proxyScheme;
-        RadioButton http = radio("HTTP", !"socks5".equals(currentScheme));
-        RadioButton socks = radio("SOCKS5", "socks5".equals(currentScheme));
+        MaterialRadioButton http = radio("HTTP", !"socks5".equals(currentScheme));
+        MaterialRadioButton socks = radio("SOCKS5", "socks5".equals(currentScheme));
         schemeGroup.addView(http);
         schemeGroup.addView(socks);
         col.addView(schemeGroup);
-        EditText host = input("Host proxy, mis. 103.1.2.3 atau proxy.example.com",
+        TextInputEditText host = input("Host proxy, mis. 103.1.2.3 atau proxy.example.com",
                 global ? store.globalProxyHost() : account.proxyHost, false);
-        EditText port = input("Port, mis. 8080",
+        TextInputEditText port = input("Port, mis. 8080",
                 String.valueOf(global ? store.globalProxyPort() : account.proxyPort), false);
         port.setInputType(InputType.TYPE_CLASS_NUMBER);
         col.addView(host);
@@ -2621,7 +2761,7 @@ public class MainActivity extends Activity {
         }).start();
     }
 
-    private static final String CURRENT_VERSION = "3.2.3";
+    private static final String CURRENT_VERSION = "4.0.1";
 
     private void checkForUpdate() {
         if (updateCheckInFlight) {
@@ -2990,7 +3130,7 @@ public class MainActivity extends Activity {
     }
 
     private View towerCard() {
-        LinearLayout c = card();
+        CardLayout c = card();
         c.addView(Ui.text(this, "Menara Tim", 16, pal.text, true));
         TextView hint = Ui.text(this,
                 "Satu lantai per akun. Ketuk lantai untuk membuka akunnya.",
@@ -3044,12 +3184,12 @@ public class MainActivity extends Activity {
             st.setTag("discStatus");
             st.setPadding(0, Ui.dp(this, 6), 0, Ui.dp(this, 8));
             c.addView(st);
-            Button stop = ghostButton("Stop diskusi");
+            MaterialButton stop = ghostButton("Stop diskusi");
             stop.setTextColor(pal.danger);
             stop.setOnClickListener(v -> stopDiscussionByUser());
             c.addView(stop, Ui.matchWrap());
         } else {
-            Button start = primaryButton("Diskusi 2 akun");
+            MaterialButton start = primaryButton("Diskusi 2 akun");
             start.setOnClickListener(v -> {
                 TeamData.Room room = team.roomById(selectedRoomId);
                 if (room != null) showDiscussionDialog(room);
@@ -3091,26 +3231,26 @@ public class MainActivity extends Activity {
         col.addView(Ui.text(this, "Akun A (membuka diskusi)", 13, pal.muted, true));
         RadioGroup groupA = new RadioGroup(this);
         for (Store.Account a : store.accounts) {
-            RadioButton rb = new RadioButton(this);
+            MaterialRadioButton rb = new MaterialRadioButton(this);
             rb.setText(a.name + "  ·  " + towerStatus(a));
             rb.setTextColor(pal.text);
             rb.setTag(a.id);
             groupA.addView(rb);
         }
-        ((RadioButton) groupA.getChildAt(0)).setChecked(true);
+        ((MaterialRadioButton) groupA.getChildAt(0)).setChecked(true);
         col.addView(groupA);
         col.addView(Ui.text(this, "Akun B (menanggapi)", 13, pal.muted, true));
         RadioGroup groupB = new RadioGroup(this);
         for (Store.Account a : store.accounts) {
-            RadioButton rb = new RadioButton(this);
+            MaterialRadioButton rb = new MaterialRadioButton(this);
             rb.setText(a.name + "  ·  " + towerStatus(a));
             rb.setTextColor(pal.text);
             rb.setTag(a.id);
             groupB.addView(rb);
         }
-        ((RadioButton) groupB.getChildAt(1)).setChecked(true);
+        ((MaterialRadioButton) groupB.getChildAt(1)).setChecked(true);
         col.addView(groupB);
-        EditText topic = input("Topik/tugas, mis. Rancang ide konten minggu ini",
+        TextInputEditText topic = input("Topik/tugas, mis. Rancang ide konten minggu ini",
                 "", true);
         topic.setMinLines(2);
         col.addView(topic);
@@ -3118,7 +3258,7 @@ public class MainActivity extends Activity {
         RadioGroup turns = new RadioGroup(this);
         turns.setOrientation(RadioGroup.HORIZONTAL);
         for (int n : new int[]{2, 4, 6}) {
-            RadioButton rb = new RadioButton(this);
+            MaterialRadioButton rb = new MaterialRadioButton(this);
             rb.setText(String.valueOf(n));
             rb.setTextColor(pal.text);
             rb.setTag(n);
@@ -3132,14 +3272,14 @@ public class MainActivity extends Activity {
                 12, pal.warn, false);
         warn.setPadding(0, Ui.dp(this, 6), 0, 0);
         col.addView(warn);
-        ScrollView sv = new ScrollView(this);
+        NestedScrollView sv = new NestedScrollView(this);
         sv.addView(col);
         AlertDialog dlg = dialog("Diskusi 2 akun — " + room.name)
                 .setView(sv)
                 .setPositiveButton("Mulai diskusi", null)
                 .setNegativeButton("Batal", null)
                 .create();
-        dlg.setOnShowListener(d -> dlg.getButton(AlertDialog.BUTTON_POSITIVE)
+        dlg.setOnShowListener(d -> dlg.getButton(android.content.DialogInterface.BUTTON_POSITIVE)
                 .setOnClickListener(v -> {
                     String aId = checkedTag(groupA);
                     String bId = checkedTag(groupB);
@@ -3836,7 +3976,7 @@ public class MainActivity extends Activity {
     }
 
     private View roomChatCard(TeamData.Room room) {
-        LinearLayout c = card();
+        CardLayout c = card();
         List<Store.Account> members = roomMembers(room);
         c.addView(Ui.text(this, room.name
                         + (room.division.isEmpty() ? "" : " · " + room.division),
@@ -3880,19 +4020,19 @@ public class MainActivity extends Activity {
             c.addView(bubble);
         }
 
-        EditText composer = input("Tulis pesan… sebut @NamaAkun untuk target tertentu",
+        TextInputEditText composer = input("Tulis pesan… sebut @NamaAkun untuk target tertentu",
                 "", true);
         composer.setMinLines(2);
         c.addView(composer);
         LinearLayout btns = Ui.row(this);
-        Button send = primaryButton("Kirim ke tim");
+        MaterialButton send = primaryButton("Kirim ke tim");
         send.setOnClickListener(v -> {
             String text = composer.getText().toString().trim();
             if (text.isEmpty()) { toast("Tulis pesan dulu"); return; }
             sendToRoom(room, text);
         });
         btns.addView(send, Ui.weight());
-        Button saveOnly = ghostButton("Simpan saja");
+        MaterialButton saveOnly = ghostButton("Simpan saja");
         saveOnly.setOnClickListener(v -> {
             String text = composer.getText().toString().trim();
             if (text.isEmpty()) { toast("Tulis pesan dulu"); return; }
@@ -3950,22 +4090,22 @@ public class MainActivity extends Activity {
     private void showRoomDialog(TeamData.Room existing) {
         LinearLayout col = Ui.column(this);
         col.setPadding(Ui.dp(this, 20), Ui.dp(this, 8), Ui.dp(this, 20), 0);
-        EditText name = input("Nama ruangan, mis. Divisi Konten",
+        TextInputEditText name = input("Nama ruangan, mis. Divisi Konten",
                 existing == null ? "" : existing.name, false);
-        EditText division = input("Divisi (opsional)",
+        TextInputEditText division = input("Divisi (opsional)",
                 existing == null ? "" : existing.division, false);
         col.addView(name);
         col.addView(division);
         col.addView(Ui.text(this, "Anggota (kosong = semua akun)", 13, pal.muted, true));
-        List<CheckBox> boxes = new ArrayList<>();
+        List<MaterialCheckBox> boxes = new ArrayList<>();
         for (Store.Account a : store.accounts) {
-            CheckBox cb = checkBox(a.name,
+            MaterialCheckBox cb = checkBox(a.name,
                     existing != null && existing.memberIds.contains(a.id));
             cb.setTag(a.id);
             boxes.add(cb);
             col.addView(cb);
         }
-        ScrollView sv = new ScrollView(this);
+        NestedScrollView sv = new NestedScrollView(this);
         sv.addView(col);
         showValidatedDialog(validatedDialog(
                         existing == null ? "Buat Ruangan" : "Edit Ruangan",
@@ -3987,7 +4127,7 @@ public class MainActivity extends Activity {
             room.name = n;
             room.division = division.getText().toString().trim();
             room.memberIds.clear();
-            for (CheckBox cb : boxes) {
+            for (MaterialCheckBox cb : boxes) {
                 if (cb.isChecked()) room.memberIds.add((String) cb.getTag());
             }
             selectedRoomId = room.id;
@@ -3998,10 +4138,10 @@ public class MainActivity extends Activity {
     }
 
     private View pollCard(TeamData.Room room) {
-        LinearLayout c = card();
+        CardLayout c = card();
         LinearLayout header = Ui.row(this);
         header.addView(Ui.text(this, "Polling", 16, pal.text, true), Ui.weight());
-        Button add = ghostButton("+ Polling");
+        MaterialButton add = ghostButton("+ Polling");
         add.setOnClickListener(v -> showPollDialog(room));
         header.addView(add);
         c.addView(header);
@@ -4025,7 +4165,7 @@ public class MainActivity extends Activity {
                 final int idx = i;
                 int votes = poll.votesFor(i);
                 int pct = totalVotes == 0 ? 0 : votes * 100 / totalVotes;
-                Button opt = ghostButton(poll.options.get(i)
+                MaterialButton opt = ghostButton(poll.options.get(i)
                         + "  ·  " + votes + " suara (" + pct + "%)");
                 opt.setLayoutParams(Ui.matchWrap());
                 opt.setOnClickListener(v -> {
@@ -4037,7 +4177,7 @@ public class MainActivity extends Activity {
                 c.addView(Ui.spacer(this, 6));
             }
             LinearLayout row = Ui.row(this);
-            Button sendPoll = ghostButton("Kirim polling ke tim");
+            MaterialButton sendPoll = ghostButton("Kirim polling ke tim");
             sendPoll.setOnClickListener(v -> {
                 if (room == null) return;
                 StringBuilder sb = new StringBuilder();
@@ -4049,7 +4189,7 @@ public class MainActivity extends Activity {
                 sendToRoom(room, sb.toString());
             });
             row.addView(sendPoll, Ui.weight());
-            Button delete = ghostButton("Hapus");
+            MaterialButton delete = ghostButton("Hapus");
             delete.setOnClickListener(v -> {
                 team.polls.remove(poll);
                 team.save();
@@ -4064,8 +4204,8 @@ public class MainActivity extends Activity {
     private void showPollDialog(TeamData.Room room) {
         LinearLayout col = Ui.column(this);
         col.setPadding(Ui.dp(this, 20), Ui.dp(this, 8), Ui.dp(this, 20), 0);
-        EditText question = input("Pertanyaan polling", "", false);
-        EditText options = input("Pilihan, pisahkan dengan koma\nmis. Lanjut, Tunda, Batal",
+        TextInputEditText question = input("Pertanyaan polling", "", false);
+        TextInputEditText options = input("Pilihan, pisahkan dengan koma\nmis. Lanjut, Tunda, Batal",
                 "", true);
         col.addView(question);
         col.addView(options);
@@ -4100,10 +4240,10 @@ public class MainActivity extends Activity {
     }
 
     private View approvalCard() {
-        LinearLayout c = card();
+        CardLayout c = card();
         LinearLayout header = Ui.row(this);
         header.addView(Ui.text(this, "Approval Izin", 16, pal.text, true), Ui.weight());
-        Button add = ghostButton("+ Minta izin");
+        MaterialButton add = ghostButton("+ Minta izin");
         add.setOnClickListener(v -> showApprovalDialog());
         header.addView(add);
         c.addView(header);
@@ -4130,7 +4270,7 @@ public class MainActivity extends Activity {
             item.addView(d);
             if ("menunggu".equals(a.status)) {
                 LinearLayout btns = Ui.row(this);
-                Button approve = primaryButton("Setuju");
+                MaterialButton approve = primaryButton("Setuju");
                 approve.setOnClickListener(v -> {
                     a.status = "disetujui";
                     team.save();
@@ -4145,7 +4285,7 @@ public class MainActivity extends Activity {
                     }
                 });
                 btns.addView(approve, Ui.weight());
-                Button reject = ghostButton("Tolak");
+                MaterialButton reject = ghostButton("Tolak");
                 reject.setOnClickListener(v -> {
                     a.status = "ditolak";
                     team.save();
@@ -4171,21 +4311,21 @@ public class MainActivity extends Activity {
     private void showApprovalDialog() {
         LinearLayout col = Ui.column(this);
         col.setPadding(Ui.dp(this, 20), Ui.dp(this, 8), Ui.dp(this, 20), 0);
-        EditText title = input("Judul permintaan izin", "", false);
-        EditText detail = input("Detail (opsional)", "", true);
+        TextInputEditText title = input("Judul permintaan izin", "", false);
+        TextInputEditText detail = input("Detail (opsional)", "", true);
         col.addView(title);
         col.addView(detail);
         col.addView(Ui.text(this, "Akun tujuan", 13, pal.muted, true));
         RadioGroup group = new RadioGroup(this);
-        List<RadioButton> radios = new ArrayList<>();
+        List<MaterialRadioButton> radios = new ArrayList<>();
         for (Store.Account a : store.accounts) {
-            RadioButton r = radio(a.name, radios.isEmpty());
+            MaterialRadioButton r = radio(a.name, radios.isEmpty());
             r.setTag(a.id);
             radios.add(r);
             group.addView(r);
         }
         col.addView(group);
-        ScrollView sv = new ScrollView(this);
+        NestedScrollView sv = new NestedScrollView(this);
         sv.addView(col);
         showValidatedDialog(validatedDialog("Minta Approval", "Buat kartu")
                 .setView(sv)
@@ -4196,7 +4336,7 @@ public class MainActivity extends Activity {
             a.id = UUID.randomUUID().toString();
             a.title = t;
             a.detail = detail.getText().toString().trim();
-            for (RadioButton r : radios) {
+            for (MaterialRadioButton r : radios) {
                 if (r.isChecked()) a.accountId = (String) r.getTag();
             }
             a.ts = System.currentTimeMillis();
@@ -4209,10 +4349,10 @@ public class MainActivity extends Activity {
     }
 
     private View stockCard() {
-        LinearLayout c = card();
+        CardLayout c = card();
         LinearLayout header = Ui.row(this);
         header.addView(Ui.text(this, "Stok Konten", 16, pal.text, true), Ui.weight());
-        Button add = ghostButton("+ Konten");
+        MaterialButton add = ghostButton("+ Konten");
         add.setOnClickListener(v -> showStockDialog());
         header.addView(add);
         c.addView(header);
@@ -4262,19 +4402,19 @@ public class MainActivity extends Activity {
     private void showStockDialog() {
         LinearLayout col = Ui.column(this);
         col.setPadding(Ui.dp(this, 20), Ui.dp(this, 8), Ui.dp(this, 20), 0);
-        EditText title = input("Judul konten", "", false);
+        TextInputEditText title = input("Judul konten", "", false);
         col.addView(title);
         col.addView(Ui.text(this, "Penanggung jawab", 13, pal.muted, true));
         RadioGroup group = new RadioGroup(this);
-        List<RadioButton> radios = new ArrayList<>();
+        List<MaterialRadioButton> radios = new ArrayList<>();
         for (Store.Account a : store.accounts) {
-            RadioButton r = radio(a.name, radios.isEmpty());
+            MaterialRadioButton r = radio(a.name, radios.isEmpty());
             r.setTag(a.id);
             radios.add(r);
             group.addView(r);
         }
         col.addView(group);
-        ScrollView sv = new ScrollView(this);
+        NestedScrollView sv = new NestedScrollView(this);
         sv.addView(col);
         showValidatedDialog(validatedDialog("Tambah Stok Konten", "Tambah")
                 .setView(sv)
@@ -4288,7 +4428,7 @@ public class MainActivity extends Activity {
             TeamData.Stock s = new TeamData.Stock();
             s.id = UUID.randomUUID().toString();
             s.title = t;
-            for (RadioButton r : radios) {
+            for (MaterialRadioButton r : radios) {
                 if (r.isChecked()) s.accountId = (String) r.getTag();
             }
             s.ts = System.currentTimeMillis();
@@ -4300,10 +4440,10 @@ public class MainActivity extends Activity {
     }
 
     private View skillCard(TeamData.Room room) {
-        LinearLayout c = card();
+        CardLayout c = card();
         LinearLayout header = Ui.row(this);
         header.addView(Ui.text(this, "Daftar Skill", 16, pal.text, true), Ui.weight());
-        Button add = ghostButton("+ Skill");
+        MaterialButton add = ghostButton("+ Skill");
         add.setOnClickListener(v -> showSkillDialog(null));
         header.addView(add);
         c.addView(header);
@@ -4327,13 +4467,13 @@ public class MainActivity extends Activity {
             pv.setPadding(0, Ui.dp(this, 3), 0, Ui.dp(this, 8));
             item.addView(pv);
             LinearLayout btns = Ui.row(this);
-            Button transfer = primaryButton("Transfer skill");
+            MaterialButton transfer = primaryButton("Transfer skill");
             transfer.setOnClickListener(v -> showSkillTransfer(skill, room));
             btns.addView(transfer, Ui.weight());
-            Button edit = ghostButton("Edit");
+            MaterialButton edit = ghostButton("Edit");
             edit.setOnClickListener(v -> showSkillDialog(skill));
             btns.addView(edit);
-            Button delete = ghostButton("Hapus");
+            MaterialButton delete = ghostButton("Hapus");
             delete.setOnClickListener(v -> {
                 team.skills.remove(skill);
                 team.save();
@@ -4349,16 +4489,16 @@ public class MainActivity extends Activity {
     private void showSkillDialog(TeamData.Skill existing) {
         LinearLayout col = Ui.column(this);
         col.setPadding(Ui.dp(this, 20), Ui.dp(this, 8), Ui.dp(this, 20), 0);
-        EditText title = input("Nama skill", existing == null ? "" : existing.title, false);
-        EditText category = input("Kategori (opsional)",
+        TextInputEditText title = input("Nama skill", existing == null ? "" : existing.title, false);
+        TextInputEditText category = input("Kategori (opsional)",
                 existing == null ? "" : existing.category, false);
-        EditText body = input("Isi skill / instruksi lengkap",
+        TextInputEditText body = input("Isi skill / instruksi lengkap",
                 existing == null ? "" : existing.body, true);
         body.setMinLines(5);
         col.addView(title);
         col.addView(category);
         col.addView(body);
-        ScrollView sv = new ScrollView(this);
+        NestedScrollView sv = new NestedScrollView(this);
         sv.addView(col);
         showValidatedDialog(validatedDialog(
                         existing == null ? "Tambah Skill" : "Edit Skill",
@@ -4424,7 +4564,7 @@ public class MainActivity extends Activity {
     }
 
     private View statsCard() {
-        LinearLayout c = card();
+        CardLayout c = card();
         c.addView(Ui.text(this, "Statistik Aktivitas Tim", 16, pal.text, true));
         int pendingApprovals = 0;
         for (TeamData.Approval a : team.approvals) {
@@ -4639,7 +4779,7 @@ public class MainActivity extends Activity {
         bar.addView(menu);
         col.addView(bar);
 
-        progressBar = new ProgressBar(this, null, android.R.attr.progressBarStyleHorizontal);
+        progressBar = new LinearProgressIndicator(this);
         progressBar.setMax(100);
         progressBar.setVisibility(View.GONE);
         col.addView(progressBar, new LinearLayout.LayoutParams(
@@ -4657,14 +4797,14 @@ public class MainActivity extends Activity {
                             + " — tekan Kirim di Muse, lalu Berikutnya.",
                     13, pal.text, false);
             broadcastBar.addView(bt, Ui.weight());
-            Button next = primaryButton(
+            MaterialButton next = primaryButton(
                     broadcastIndex + 1 < broadcastQueue.size() ? "Berikutnya" : "Selesai");
             next.setOnClickListener(v -> {
                 broadcastIndex++;
                 openBroadcastStep();
             });
             broadcastBar.addView(next);
-            Button cancel = ghostButton("Batal");
+            MaterialButton cancel = ghostButton("Batal");
             cancel.setOnClickListener(v -> {
                 broadcastQueue.clear();
                 broadcastIndex = -1;
@@ -4685,7 +4825,7 @@ public class MainActivity extends Activity {
                     Ui.dp(this, 12), Ui.dp(this, 8));
             discussionBarText = Ui.text(this, discStatus, 13, pal.text, false);
             discBar.addView(discussionBarText, Ui.weight());
-            Button stopDisc = ghostButton("Stop");
+            MaterialButton stopDisc = ghostButton("Stop");
             stopDisc.setTextColor(pal.danger);
             stopDisc.setOnClickListener(v -> stopDiscussionByUser());
             discBar.addView(stopDisc);
@@ -4982,6 +5122,22 @@ public class MainActivity extends Activity {
      *  or script navigation (H1). */
     private boolean handleNavigation(String accountId, WebView view, Uri uri,
                                      boolean inOverlay, boolean hasGesture) {
+        // File attachments must never load as a page: muse.ai
+        // serves them inline, so the tab would render binary as
+        // garbage text. Route user-tapped file URLs to the
+        // confirmed DownloadManager path (session cookies only
+        // for session hosts, see enqueueHttpsDownload).
+        String navScheme = uri.getScheme() == null ? ""
+                : uri.getScheme().toLowerCase(Locale.ROOT);
+        if (hasGesture && (navScheme.equals("https") || navScheme.equals("http"))
+                && LinkPolicy.isLikelyFileDownload(uri)) {
+            Uri httpsUri = LinkPolicy.upgradeToHttps(uri);
+            String filename = sanitizeFilename(URLUtil.guessFileName(
+                    httpsUri.toString(), null, null));
+            confirmHttpsDownload(accountId, httpsUri, filename, null,
+                    view.getSettings().getUserAgentString(), inOverlay, -1);
+            return true;
+        }
         LinkPolicy.Action action = LinkPolicy.decide(uri);
         switch (action) {
             case INTERNAL: {
@@ -5235,7 +5391,7 @@ public class MainActivity extends Activity {
             if (accountId.equals(activeAccountId) && progressBar != null
                     && screen == Screen.BROWSER) {
                 progressBar.setVisibility(newProgress >= 100 ? View.GONE : View.VISIBLE);
-                progressBar.setProgress(newProgress);
+                progressBar.setProgressCompat(newProgress, true);
             }
         }
 
@@ -5572,32 +5728,48 @@ public class MainActivity extends Activity {
                     openExternalIntent(uri);
                     return;
                 }
-                if (isDangerousDownload(filename)) {
-                    toastLong("Unduhan ditolak: jenis file " + filename
-                            + " berbahaya");
-                    return;
-                }
-                if (contentLength > MAX_DOWNLOAD_BYTES) {
-                    toastLong("Unduhan ditolak: lebih dari 25 MB");
-                    return;
-                }
-                String host = uri.getHost() == null ? "?" : uri.getHost();
-                // S4: every download is confirmed with name + host.
-                dialog("Unduh file?")
-                        .setMessage(filename + "\ndari " + host
-                                + (contentLength > 0
-                                        ? "\nUkuran: "
-                                                + Ui.formatBytes(contentLength)
-                                        : "\nUkuran tidak diketahui"))
-                        .setPositiveButton("Unduh", (d, w) -> enqueueHttpsDownload(
-                                accountId, uri, filename, mimeType,
-                                userAgent, inOverlay))
-                        .setNegativeButton("Batal", null)
-                        .show();
+                confirmHttpsDownload(accountId, uri, filename, mimeType,
+                        userAgent, inOverlay, contentLength);
             } catch (Exception e) {
                 toastLong("Unduhan gagal dimulai");
             }
         }
+    }
+
+    /** S4: every https download is confirmed with name + host.
+     *  .apk is allowed only through this explicit confirmation
+     *  (never auto-installed); other executable types stay
+     *  blocked by isDangerousDownload. */
+    private void confirmHttpsDownload(String accountId, Uri uri,
+                                      String filename, String mimeType,
+                                      String userAgent, boolean inOverlay,
+                                      long contentLength) {
+        if (isDangerousDownload(filename)) {
+            toastLong("Unduhan ditolak: jenis file " + filename
+                    + " berbahaya");
+            return;
+        }
+        if (contentLength > MAX_DOWNLOAD_BYTES) {
+            toastLong("Unduhan ditolak: lebih dari 25 MB");
+            return;
+        }
+        String host = uri.getHost() == null ? "?" : uri.getHost();
+        String msg = filename + "\ndari " + host
+                + (contentLength > 0
+                        ? "\nUkuran: " + Ui.formatBytes(contentLength)
+                        : "\nUkuran tidak diketahui");
+        if (filename.toLowerCase(Locale.ROOT).endsWith(".apk")) {
+            msg += "\n\nIni file aplikasi Android (APK). Unduh hanya "
+                    + "bila kamu percaya sumbernya; file tidak akan "
+                    + "dipasang otomatis.";
+        }
+        dialog("Unduh file?")
+                .setMessage(msg)
+                .setPositiveButton("Unduh", (d, w) -> enqueueHttpsDownload(
+                        accountId, uri, filename, mimeType,
+                        userAgent, inOverlay))
+                .setNegativeButton("Batal", null)
+                .show();
     }
 
     private void enqueueHttpsDownload(String accountId, Uri uri,
@@ -5705,7 +5877,7 @@ public class MainActivity extends Activity {
 
     private boolean isDangerousDownload(String filename) {
         String lower = filename.toLowerCase(Locale.ROOT);
-        String[] blocked = {".apk", ".html", ".htm", ".js", ".mjs", ".jar",
+        String[] blocked = {".html", ".htm", ".js", ".mjs", ".jar",
                 ".dex", ".sh", ".exe", ".msi", ".bat", ".cmd", ".ps1",
                 ".vbs", ".scr", ".com", ".xapk", ".apks", ".svg", ".hta",
                 ".dmg", ".pkg", ".deb", ".rpm", ".war", ".jnlp"};
@@ -5727,10 +5899,17 @@ public class MainActivity extends Activity {
             return;
         }
         // S4: blob/data downloads are confirmed with name + source
-        // before anything is written.
+        // before anything is written. APK gets an explicit warning
+        // and is never auto-installed.
+        String saveMsg = filename + "\ndari " + hostLabel
+                + "\nUkuran: " + Ui.formatBytes(bytes.length);
+        if (filename.toLowerCase(Locale.ROOT).endsWith(".apk")) {
+            saveMsg += "\n\nIni file aplikasi Android (APK). Simpan "
+                    + "hanya bila kamu percaya sumbernya; file tidak "
+                    + "akan dipasang otomatis.";
+        }
         dialog("Simpan unduhan?")
-                .setMessage(filename + "\ndari " + hostLabel
-                        + "\nUkuran: " + Ui.formatBytes(bytes.length))
+                .setMessage(saveMsg)
                 .setPositiveButton("Simpan", (d, w) -> writeDownloadBytes(
                         filename, mime, bytes))
                 .setNegativeButton("Batal", null)
@@ -5939,9 +6118,63 @@ public class MainActivity extends Activity {
                 }).start();
                 break;
             }
-            case "download_error":
-                toastLong("Unduhan gagal (" + data.optString("reason", "?") + ")");
+            case "https_download": {
+                // Anchor with download attr / file extension tapped
+                // in the page (bridge intercepts before the WebView
+                // can render the file as text).
+                Uri dlUri = Uri.parse(data.optString("url", ""));
+                if (!"https".equalsIgnoreCase(dlUri.getScheme())) {
+                    toastLong("Unduhan ditolak: bukan https");
+                    break;
+                }
+                String dlName = data.optString("filename", "");
+                if (dlName.isEmpty()) {
+                    dlName = URLUtil.guessFileName(
+                            dlUri.toString(), null, null);
+                }
+                WebView tab = pool.get(accountId);
+                confirmHttpsDownload(accountId, dlUri,
+                        sanitizeFilename(dlName), null,
+                        tab != null
+                                ? tab.getSettings().getUserAgentString()
+                                : null,
+                        false, -1);
                 break;
+            }
+            case "download_error": {
+                String reason = data.optString("reason", "?");
+                String explain;
+                switch (reason) {
+                    case "too_large":
+                        explain = "File lebih dari 25 MB, melebihi batas "
+                                + "unduhan di dalam app.";
+                        break;
+                    case "http":
+                        explain = "Server menolak unduhan (HTTP "
+                                + data.optInt("status", 0) + "). Sesi "
+                                + "mungkin kedaluwarsa; muat ulang halaman "
+                                + "lalu coba lagi.";
+                        break;
+                    case "empty":
+                        explain = "File yang diterima kosong. Ketuk "
+                                + "lampiran sekali lagi.";
+                        break;
+                    default:
+                        explain = "File tidak bisa diambil dari halaman "
+                                + "chat. Ketuk lampiran sekali lagi; bila "
+                                + "tetap gagal, buka muse.ai di browser "
+                                + "HP dan unduh dari sana.";
+                        break;
+                }
+                dialog("Unduhan gagal")
+                        .setMessage(explain)
+                        .setPositiveButton("Buka di browser", (d, w) ->
+                                openExternalIntent(
+                                        Uri.parse("https://muse.ai")))
+                        .setNegativeButton("Tutup", null)
+                        .show();
+                break;
+            }
             default:
                 break;
         }
@@ -6313,7 +6546,7 @@ public class MainActivity extends Activity {
             summary.append("\nImpor lengkap: menerapkan semua di atas persis "
                     + "seperti file. Hanya untuk backup buatanmu sendiri.");
         }
-        AlertDialog.Builder b = dialog("Impor backup?")
+        MaterialAlertDialogBuilder b = dialog("Impor backup?")
                 .setMessage(summary.toString())
                 .setPositiveButton("Impor aman",
                         (d, w) -> applyImportBackup(json, false))

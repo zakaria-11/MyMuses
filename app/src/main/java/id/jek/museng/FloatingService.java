@@ -14,12 +14,17 @@ import android.view.Gravity;
 import android.view.MotionEvent;
 import android.view.View;
 import android.view.WindowManager;
-import android.widget.Button;
-import android.widget.EditText;
 import android.widget.LinearLayout;
-import android.widget.ScrollView;
 import android.widget.TextView;
 import android.widget.Toast;
+import android.content.Context;
+import android.content.res.ColorStateList;
+import android.view.ContextThemeWrapper;
+
+import androidx.core.widget.NestedScrollView;
+
+import com.google.android.material.button.MaterialButton;
+import com.google.android.material.textfield.TextInputEditText;
 
 /**
  * Floating chat session: a draggable bubble over other apps.
@@ -273,7 +278,7 @@ public class FloatingService extends Service {
                     13, pal.muted, false);
             lockedSub.setPadding(0, Ui.dp(this, 6), 0, Ui.dp(this, 12));
             lockedCol.addView(lockedSub);
-            Button openApp = smallButton("Buka aplikasi");
+            MaterialButton openApp = smallButton("Buka aplikasi");
             openApp.setOnClickListener(v -> {
                 Intent intent = new Intent(this, MainActivity.class);
                 intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK
@@ -349,7 +354,7 @@ public class FloatingService extends Service {
                             : "authenticated".equals(a.authState) ? "Sudah login" : "Siap";
             texts.addView(Ui.text(this, status, 12, pal.muted, false));
             row.addView(texts, Ui.weight());
-            Button open = smallButton("Buka");
+            MaterialButton open = smallButton("Buka");
             open.setOnClickListener(v -> {
                 if (!guardPanelAction()) return;
                 selectedAccountId = a.id;
@@ -368,7 +373,7 @@ public class FloatingService extends Service {
             col.addView(row);
         }
 
-        EditText prompt = new EditText(this);
+        TextInputEditText prompt = new TextInputEditText(themed());
         prompt.setHint("Prompt cepat untuk akun terpilih…");
         prompt.setHintTextColor(pal.muted);
         prompt.setTextColor(pal.text);
@@ -382,7 +387,7 @@ public class FloatingService extends Service {
 
         LinearLayout actions = Ui.row(this);
         actions.setPadding(0, Ui.dp(this, 10), 0, 0);
-        Button send = smallButton("Isi ke akun");
+        MaterialButton send = smallButton("Isi ke akun");
         send.setOnClickListener(v -> {
             if (!guardPanelAction()) return;
             String text = prompt.getText().toString().trim();
@@ -394,7 +399,7 @@ public class FloatingService extends Service {
             openAccount(selectedAccountId, text);
         });
         actions.addView(send, Ui.weight());
-        Button auto = smallButton(autoLabel());
+        MaterialButton auto = smallButton(autoLabel());
         auto.setOnClickListener(v -> {
             if (!guardPanelAction()) return;
             // Reload right before saving so a toggle here cannot
@@ -435,7 +440,7 @@ public class FloatingService extends Service {
         actions.addView(auto, Ui.weight());
         col.addView(actions);
 
-        Button stop = smallButton("Matikan bubble");
+        MaterialButton stop = smallButton("Matikan bubble");
         stop.setOnClickListener(v -> stopSelf());
         LinearLayout.LayoutParams slp = Ui.matchWrap();
         slp.topMargin = Ui.dp(this, 8);
@@ -444,7 +449,7 @@ public class FloatingService extends Service {
 
         final int maxPanelHeight = Math.min(Ui.dp(this, 560),
                 (int) (screenHeight() * 0.82f));
-        ScrollView scroll = new ScrollView(this) {
+        NestedScrollView scroll = new NestedScrollView(this) {
             @Override
             protected void onMeasure(int widthSpec, int heightSpec) {
                 int capped = MeasureSpec.makeMeasureSpec(
@@ -499,13 +504,22 @@ public class FloatingService extends Service {
         return anyOn ? "⚡ Auto sebagian" : "⚡ Auto OFF";
     }
 
-    private Button smallButton(String label) {
-        Button b = new Button(this);
+    /** Panel hidup di window overlay: widget Material butuh
+     *  konteks bertema aplikasi, bukan konteks Service polos. */
+    private Context themed() {
+        return new ContextThemeWrapper(this, R.style.AppTheme);
+    }
+
+    private MaterialButton smallButton(String label) {
+        MaterialButton b = new MaterialButton(themed());
         b.setText(label);
         b.setAllCaps(false);
         b.setTextSize(13);
         b.setTextColor(pal.text);
-        b.setBackground(Ui.rounded(pal.surfaceAlt, pal.border, 10, this));
+        b.setBackgroundTintList(ColorStateList.valueOf(pal.surfaceAlt));
+        b.setStrokeColor(ColorStateList.valueOf(pal.border));
+        b.setStrokeWidth(Math.max(1, Ui.dp(this, 1)));
+        b.setCornerRadius(Ui.dp(this, 10));
         b.setPadding(Ui.dp(this, 10), Ui.dp(this, 6), Ui.dp(this, 10), Ui.dp(this, 6));
         return b;
     }

@@ -83,6 +83,26 @@ public final class LinkPolicy {
         }
     }
 
+    /** True when a main-frame URL points at a downloadable file
+     *  rather than a page. muse.ai serves chat attachments inline
+     *  (no Content-Disposition), so without this the WebView
+     *  navigates to the file and renders binary as garbage text
+     *  instead of firing the DownloadListener. */
+    public static boolean isLikelyFileDownload(Uri uri) {
+        if (uri == null) return false;
+        String path = uri.getPath();
+        if (path == null) return false;
+        String p = path.toLowerCase(Locale.ROOT);
+        String[] exts = {".apk", ".zip", ".rar", ".7z", ".tar", ".gz",
+                ".tgz", ".pdf", ".doc", ".docx", ".xls", ".xlsx",
+                ".ppt", ".pptx", ".csv", ".epub", ".mp3", ".wav",
+                ".ogg", ".mp4", ".mov", ".mkv", ".webm", ".ics", ".vcf"};
+        for (String ext : exts) if (p.endsWith(ext)) return true;
+        // Attachment endpoints without a file extension in the path.
+        return p.contains("/download/") || p.endsWith("/download")
+                || p.contains("/attachments/") || p.contains("/attachment/");
+    }
+
     public static Uri upgradeToHttps(Uri uri) {
         if (uri != null && "http".equalsIgnoreCase(uri.getScheme())) {
             return uri.buildUpon().scheme("https").build();

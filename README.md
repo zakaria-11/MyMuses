@@ -1,4 +1,4 @@
-# My Muses v3.2.3
+# My Muses v4.0.1
 
 Manajer multi-akun Muse untuk Android. Tiap akun punya tab WebView dengan
 sesi login terisolasi, jadi pindah akun tidak perlu login ulang.
@@ -29,7 +29,13 @@ Karena package berbeda, akun perlu login sekali lagi di app ini.
   (bisa diatur 1–5), sisanya dilepas dari RAM (sesi tetap tersimpan).
   Tab hangat tetap terpasang di belakang UI supaya Muse yang sedang bekerja
   di akun lain tidak berhenti.
-- **Ukuran 113 KB** (sebelumnya 16 MB) — Java native tanpa Compose.
+- **Perbaikan unduhan lampiran (v4.0.1):** klik lampiran muse.ai tidak lagi dirender sebagai teks biner; blob dipertahankan bridge sebelum di-revoke halaman, URL file dialihkan ke DownloadManager dengan cookie sesi profil, APK bisa diunduh lewat konfirmasi eksplisit (tidak pernah dipasang otomatis), dan kegagalan unduhan menampilkan sebab + jalan keluar.
+- **Komponen standar Android (v4.0.0):** AndroidX AppCompat + Material 3
+  (MaterialButton, MaterialCardView, SwitchMaterial, dialog Material,
+  BottomNavigationView, RecyclerView, NestedScrollView) dan window
+  insets edge-to-edge yang benar — judul, header tab akun, dan bottom
+  nav tidak lagi bertumpuk status/navigation bar. Ukuran APK normal
+  ±5,9 MB; tidak lagi dipangkas demi kecil.
 
 ## Fitur
 
@@ -149,13 +155,15 @@ Karena package berbeda, akun perlu login sekali lagi di app ini.
 ## Build
 
 `./build-manual.sh` (javac + aapt2 + d8 + apksigner, tanpa Gradle daemon)
-menghasilkan `~/workspace/your_files/MyMuses-v3.2.3.apk`.
+menghasilkan `~/workspace/your_files/MyMuses-v4.0.1.apk`.
+Dependensi AndroidX/Material diunduh dari Maven resmi oleh
+`build-manual.py` (daftar pin hasil resolusi Gradle) dan resource
+library digabung `merge-res.py`, setara build Gradle/CI.
 File Gradle juga disertakan untuk dibuka di Android Studio.
 
 ## Hemat & anti-kill
 
-- APK ±213 KB (app contoh lama ±15,8 MB — sekitar 89x lebih kecil),
-  tanpa Compose/framework UI berat; UI native programmatic.
+- APK ±5,9 MB dengan komponen standar AndroidX/Material 3.
 - Tab akun idle di latar di-pause (timer JS beku, CPU mendekati nol) dan
   prioritas renderer-nya dilepas agar Android bisa merebut memori tab
   idle, bukan membunuh app. Akun yang sedang bekerja tetap jalan penuh.

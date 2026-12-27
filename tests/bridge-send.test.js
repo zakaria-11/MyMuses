@@ -288,3 +288,8 @@ console.log('same approval card: OK');
 
 console.log('ALL BRIDGE TESTS PASSED');
 process.exit(0);
+
+// --- blob registry: retained Blob survives URL revocation ---
+T.rememberBlob('blob:https://muse.ai/abc', { size: 3, type: 'x/y' });
+assert.strictEqual(T.blobRegistry['blob:https://muse.ai/abc'].size, 3);
+console.log('blobRegistry: OK');

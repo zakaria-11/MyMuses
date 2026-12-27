@@ -1,5 +1,10 @@
 #!/bin/sh
 # Build manual tanpa Gradle daemon (javac + aapt2 + d8 + apksigner).
+# v4.0.0: komponen standar AndroidX AppCompat + Material 3 +
+# RecyclerView + Lifecycle. Dependensi diunduh dari Maven resmi
+# (Google Maven / Maven Central) oleh build-manual.py; resource
+# tiap AAR dikompilasi dan di-link bersama resource aplikasi,
+# sama seperti yang dilakukan Gradle/AGP.
 set -e
 export JAVA_HOME=${JAVA_HOME:-$HOME/jdk17}
 export PATH=$JAVA_HOME/bin:$PATH
@@ -8,55 +13,86 @@ AJ=$HOME/android-sdk/platforms/android-35/android.jar
 cd "$(dirname "$0")"
 mkdir -p build-manual/deps build-manual/gen
 
-# androidx.webkit (MULTI_PROFILE) + annotation, dari Google Maven.
-if [ ! -f build-manual/deps/webkit/classes.jar ]; then
-  curl -fsSL -o build-manual/deps/webkit.aar \
-    https://dl.google.com/dl/android/maven2/androidx/webkit/webkit/1.12.1/webkit-1.12.1.aar
-  python3 -c "import zipfile,sys; zipfile.ZipFile(sys.argv[1]).extract('classes.jar', sys.argv[2])" \
-    build-manual/deps/webkit.aar build-manual/deps/webkit
-fi
-if [ ! -f build-manual/deps/annotation.jar ]; then
-  curl -fsSL -o build-manual/deps/annotation.jar \
-    https://dl.google.com/dl/android/maven2/androidx/annotation/annotation/1.9.1/annotation-1.9.1.jar
-fi
+python3 build-manual.py
 
-for a in api provider aidl shared; do
-  if [ ! -f build-manual/deps/shizuku-$a/classes.jar ]; then
-    curl -fsSL -o build-manual/deps/shizuku-$a.aar \
-      https://repo1.maven.org/maven2/dev/rikka/shizuku/$a/13.1.5/$a-13.1.5.aar
-    python3 -c "import zipfile,sys; zipfile.ZipFile(sys.argv[1]).extract('classes.jar', sys.argv[2])" \
-      build-manual/deps/shizuku-$a.aar build-manual/deps/shizuku-$a
-  fi
-done
+# Ekstrak AAR: classes.jar + res/ + package name untuk R.java.
+python3 - <<'PY'
+import json, os, re, shutil, zipfile
+deps = json.load(open("build-manual/deps.json"))
+meta = []
+for d in deps:
+    src = os.path.join("build-manual/deps", d["file"])
+    out = os.path.join("build-manual/deps", d["artifact"] + "-" + d["version"])
+    if d["ext"] == "aar":
+        if os.path.isdir(out):
+            shutil.rmtree(out)
+        os.makedirs(out)
+        with zipfile.ZipFile(src) as z:
+            z.extractall(out)
+        man = open(os.path.join(out, "AndroidManifest.xml"),
+                   encoding="utf-8", errors="replace").read()
+        m = re.search(r'package="([^"]+)"', man)
+        pkg = m.group(1) if m else d["group"]
+        meta.append({**d, "dir": out, "package": pkg,
+                     "jar": os.path.join(out, "classes.jar"),
+                     "res": os.path.join(out, "res")
+                     if os.path.isdir(os.path.join(out, "res")) else None})
+    else:
+        meta.append({**d, "dir": None, "package": None,
+                     "jar": src, "res": None})
+json.dump(meta, open("build-manual/deps-meta.json", "w"), indent=1)
+print("extracted", len(meta))
+PY
 
-$BT/aapt2 compile --dir app/src/main/res -o build-manual/res.zip
+# Merge + kompilasi resource aplikasi dan library.
+python3 merge-res.py
+rm -rf build-manual/gen
+mkdir -p build-manual/gen
+$BT/aapt2 compile --dir build-manual/merged-res -o build-manual/merged.zip
+
+EXTRA_PACKAGES=$(python3 -c "
+import json
+pkgs = sorted({d['package'] for d in json.load(open('build-manual/deps-meta.json')) if d['package'] and d['res']})
+print(':'.join(pkgs))")
 $BT/aapt2 link -o build-manual/base.apk -I $AJ \
   --manifest app/src/main/AndroidManifest.xml \
   -A app/src/main/assets \
-  --java build-manual/gen --min-sdk-version 29 --target-sdk-version 35 \
-  --version-code 323 --version-name 3.2.3 build-manual/res.zip
+  --java build-manual/gen \
+  --extra-packages "$EXTRA_PACKAGES" \
+  --min-sdk-version 29 --target-sdk-version 35 \
+  --version-code 401 --version-name 4.0.1 \
+  build-manual/merged.zip
 
-rm -rf build-manual/classes build-manual/app-classes.jar build-manual/classes.dex
+CP=$(python3 -c "
+import json
+print(':'.join(d['jar'] for d in json.load(open('build-manual/deps-meta.json'))))")
+rm -rf build-manual/classes build-manual/app-classes.jar \
+  build-manual/classes.dex build-manual/classes2.dex
 mkdir -p build-manual/classes
 find app/src/main/java build-manual/gen -name '*.java' > build-manual/sources.txt
 javac -encoding UTF-8 -source 17 -target 17 \
-  -cp $AJ:build-manual/deps/webkit/classes.jar:build-manual/deps/annotation.jar:build-manual/deps/shizuku-api/classes.jar:build-manual/deps/shizuku-provider/classes.jar \
+  -cp "$AJ:$CP" \
   -d build-manual/classes @build-manual/sources.txt
 (cd build-manual/classes && jar cf ../app-classes.jar .)
+# shellcheck disable=SC2046
 $BT/d8 --lib $AJ --min-api 29 --output build-manual \
   build-manual/app-classes.jar \
-  build-manual/deps/webkit/classes.jar \
-  build-manual/deps/annotation.jar \
-  build-manual/deps/shizuku-api/classes.jar \
-  build-manual/deps/shizuku-provider/classes.jar \
-  build-manual/deps/shizuku-aidl/classes.jar \
-  build-manual/deps/shizuku-shared/classes.jar
+  $(python3 -c "
+import json
+import os; jars=[d['jar'] for d in json.load(open('build-manual/deps-meta.json'))]; rp='build-manual/deps/emoji2-1.3.0/libs/repackaged.jar'; jars.append(rp) if os.path.exists(rp) else None; print(' '.join(jars))")
 
 python3 - <<'PY'
-import zipfile, shutil
+import glob, os, zipfile, shutil
 shutil.copy('build-manual/base.apk', 'build-manual/unsigned.apk')
 with zipfile.ZipFile('build-manual/unsigned.apk', 'a', zipfile.ZIP_DEFLATED) as z:
-    z.write('build-manual/classes.dex', 'classes.dex')
+    for dex in sorted(glob.glob('build-manual/classes*.dex')):
+        z.write(dex, os.path.basename(dex))
+    # META-INF/services coroutines (d8 tidak menyalin resource jar).
+    with zipfile.ZipFile(
+            'build-manual/deps/kotlinx-coroutines-android-1.7.3.jar') as jar:
+        for name in jar.namelist():
+            if name.startswith('META-INF/services/'):
+                z.writestr(name, jar.read(name))
 PY
 $BT/zipalign -f 4 build-manual/unsigned.apk build-manual/aligned.apk
 [ -f build-manual/debug.keystore ] || keytool -genkeypair -keystore build-manual/debug.keystore \
@@ -64,8 +100,8 @@ $BT/zipalign -f 4 build-manual/unsigned.apk build-manual/aligned.apk
   -validity 10000 -dname 'CN=Android Debug,O=Android,C=US'
 mkdir -p "$HOME/workspace/your_files"
 $BT/apksigner sign --ks build-manual/debug.keystore --ks-pass pass:android \
-  --key-pass pass:android --out "$HOME/workspace/your_files/MyMuses-v3.2.3.apk" \
+  --key-pass pass:android --out "$HOME/workspace/your_files/MyMuses-v4.0.1.apk" \
   build-manual/aligned.apk
-$BT/apksigner verify --print-certs "$HOME/workspace/your_files/MyMuses-v3.2.3.apk" | head -n 3
-ls -lh "$HOME/workspace/your_files/MyMuses-v3.2.3.apk"
+$BT/apksigner verify --print-certs "$HOME/workspace/your_files/MyMuses-v4.0.1.apk" | head -n 3
+ls -lh "$HOME/workspace/your_files/MyMuses-v4.0.1.apk"
 echo BUILD_OK
