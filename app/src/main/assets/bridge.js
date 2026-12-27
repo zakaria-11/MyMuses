@@ -251,10 +251,14 @@
     return false;
   }
 
+  // Returns 'approved' | 'review' | 'sensitive' | 'none' so the
+  // native approve-all sweep (v4.2.0) can tell what happened
+  // instead of guessing from the pending flag alone.
   function tryAutoApprove(cfg) {
-    if (Date.now() - lastActionAt < 1200) return;
+    if (Date.now() - lastActionAt < 1200) return 'none';
     var items = clickables();
-    if (!items.length) return;
+    if (!items.length) return 'none';
+    var sawSensitive = false;
 
     function contextOk(item) {
       // Per-card context (M4/S2): a Deny/Tolak button somewhere on
@@ -296,7 +300,7 @@
         if (recentlyClicked(item.el, 6000)) continue;
         if (!contextOk(item)) continue;
         var cue = sensitiveHit(item);
-        if (cue) { reportBlocked(item, cue); continue; }
+        if (cue) { sawSensitive = true; reportBlocked(item, cue); continue; }
         // Radio/option style choices need a following confirm click;
         // remember that so the next scan can finish the job.
         var role = item.el.getAttribute && item.el.getAttribute('role');
@@ -306,7 +310,7 @@
           scheduleScan(500);
           scheduleScan(1100);
         }
-        return;
+        return 'approved';
       }
     }
 
@@ -319,10 +323,10 @@
         if (recentlyClicked(ci.el, 6000)) continue;
         if (!contextOk(ci)) continue;
         var cue2 = sensitiveHit(ci);
-        if (cue2) { reportBlocked(ci, cue2); continue; }
+        if (cue2) { sawSensitive = true; reportBlocked(ci, cue2); continue; }
         window.__musengAwaitConfirm = 0;
         doClick(ci, 'auto_approved');
-        return;
+        return 'approved';
       }
     }
 
@@ -333,15 +337,32 @@
       if (recentlyClicked(ri.el, 5000)) continue;
       if (!contextOk(ri)) continue;
       var cue3 = sensitiveHit(ri);
-      if (cue3) { reportBlocked(ri, cue3); continue; }
+      if (cue3) { sawSensitive = true; reportBlocked(ri, cue3); continue; }
       doClick(ri, 'auto_review_clicked');
       // The sheet animates in; rescan a few times to catch its buttons.
       scheduleScan(450);
       scheduleScan(1000);
       scheduleScan(1800);
-      return;
+      return 'review';
     }
+    return sawSensitive ? 'sensitive' : 'none';
   }
+
+  // One explicit approval attempt for the native approve-all
+  // sweep: the user tapped "Setujui semua izin" once, so this
+  // runs even when per-account auto-approve is off. Mode
+  // (once/always) and the sensitive guard still follow the
+  // account's stored config; a discussion pause still wins.
+  window.__musengApproveOnce = function (t) {
+    if (!tokenOk(t)) return 'UNAUTHORIZED';
+    try {
+      if (automationPaused) return 'paused';
+      if (!hasPendingApproval()) return 'none';
+      return tryAutoApprove(getConfig());
+    } catch (e) {
+      return 'none';
+    }
+  };
 
   // ---- Auto-choice: pick the option that continues progress ----
   var PROCEED_CUES = [

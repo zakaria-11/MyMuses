@@ -43,6 +43,8 @@ public class FloatingService extends Service {
     private Store store;
     private Ui.Palette pal;
     private String selectedAccountId;
+    private boolean approveConfirmArmed;
+    private long approveConfirmAt;
     private final android.os.Handler handler =
             new android.os.Handler(android.os.Looper.getMainLooper());
     // While the panel is open, re-check the PIN grace period so the
@@ -64,8 +66,11 @@ public class FloatingService extends Service {
 
     private void closePanel() {
         handler.removeCallbacks(pinWatch);
-        removeView(panel);
-        panel = null;
+        // Referensi hanya dilepas bila window benar-benar terlepas;
+        // bila removeView gagal, panel lama tetap tercatat supaya
+        // toggle berikutnya mencoba melepasnya lagi, bukan menumpuk
+        // window panel baru di atasnya (v4.1.1).
+        if (removeView(panel)) panel = null;
     }
 
     /** Every panel action re-checks the PIN lock (S1): opening the
@@ -151,19 +156,22 @@ public class FloatingService extends Service {
     public void onDestroy() {
         try {
             handler.removeCallbacksAndMessages(null);
-            removeView(panel);
-            removeView(bubble);
-            panel = null;
-            bubble = null;
+            if (removeView(panel)) panel = null;
+            if (removeView(bubble)) bubble = null;
         } catch (Throwable ignored) { }
         super.onDestroy();
     }
 
-    private void removeView(View v) {
-        if (v != null && wm != null) {
-            try {
-                wm.removeView(v);
-            } catch (Throwable ignored) { }
+    /** true bila view tidak lagi terpasang di WindowManager. */
+    private boolean removeView(View v) {
+        if (v == null) return true;
+        if (wm == null) return false;
+        try {
+            wm.removeView(v);
+            return true;
+        } catch (Throwable t) {
+            CrashLog.record(this, "FloatingService.removeView", t);
+            return false;
         }
     }
 
@@ -352,12 +360,16 @@ public class FloatingService extends Service {
         col.setElevation(Ui.dp(this, 10));
 
         LinearLayout header = Ui.row(this);
-        header.addView(Ui.text(this, "Sesi Mengambang", 16, pal.text, true), Ui.weight());
+        header.addView(Ui.text(this, "My Muses — Panel", 16, pal.text, true), Ui.weight());
         TextView close = Ui.text(this, "✕", 16, pal.muted, true);
         close.setPadding(Ui.dp(this, 8), Ui.dp(this, 4), Ui.dp(this, 4), Ui.dp(this, 4));
         close.setOnClickListener(v -> togglePanel());
         header.addView(close);
         col.addView(header);
+        col.addView(panelSummary());
+        col.addView(approveAllButton());
+        col.addView(actionGrid());
+        col.addView(automationQuick());
 
         if (store.accounts.isEmpty()) {
             col.addView(Ui.text(this, "Belum ada akun. Tambah dulu di aplikasi.",
@@ -517,6 +529,226 @@ public class FloatingService extends Service {
             panel = null;
             Toast.makeText(this, "Panel mengambang gagal dibuka", Toast.LENGTH_SHORT).show();
         }
+    }
+
+    /** Ringkasan data nyata saja: tidak ada persen token palsu. */
+    private View panelSummary() {
+        LinearLayout col = Ui.column(this);
+        col.setPadding(0, Ui.dp(this, 6), 0, Ui.dp(this, 2));
+        Store.Account a = store.byId(selectedAccountId);
+        if (a == null) a = store.byId(store.lastAccountId());
+        String name = a != null ? a.name : "Belum ada akun";
+        String status = a == null ? ""
+                : "working".equals(store.runtimeStatus(a.id))
+                        ? "Sedang bekerja"
+                        : "logged_out".equals(a.authState)
+                                || "needs_auth".equals(store.runtimeStatus(a.id))
+                                        ? "Perlu login"
+                                        : "authenticated".equals(a.authState)
+                                                ? "Sudah login" : "Siap";
+        col.addView(Ui.text(this, name + " · " + status, 14, pal.text, true));
+        col.addView(Ui.text(this,
+                "Akun " + store.accounts.size()
+                        + " · Sesi aktif " + store.runtimePoolSize()
+                        + "/" + store.maxWarmTabs()
+                        + " · Izin menunggu " + store.runtimePendingCount(),
+                12, pal.muted, false));
+        String sweep = store.approveAllStatus();
+        if (!sweep.isEmpty()) {
+            TextView st = Ui.text(this, sweep, 12, pal.accent, false);
+            st.setPadding(0, Ui.dp(this, 4), 0, 0);
+            col.addView(st);
+        }
+        return col;
+    }
+
+    private View approveAllButton() {
+        LinearLayout col = Ui.column(this);
+        col.setPadding(0, Ui.dp(this, 8), 0, 0);
+        if (store.approveAllRunning()) {
+            MaterialButton stop = smallButton("■ Stop setujui semua izin");
+            stop.setTextColor(pal.danger);
+            stop.setOnClickListener(v -> {
+                if (!guardPanelAction()) return;
+                panelAction("approve_all_stop", false);
+                togglePanel();
+                togglePanel();
+            });
+            col.addView(stop, Ui.matchWrap());
+            return col;
+        }
+        int pending = store.runtimePendingCount();
+        MaterialButton big = smallButton(approveConfirmArmed
+                ? "Ketuk lagi: setujui izin di " + store.accounts.size()
+                        + " akun"
+                : "✓ Setujui semua izin"
+                        + (pending > 0 ? " (" + pending + " menunggu)" : ""));
+        big.setTextColor(pal.onAccent);
+        big.setBackgroundTintList(
+                android.content.res.ColorStateList.valueOf(pal.accent));
+        big.setTextSize(15);
+        big.setOnClickListener(v -> {
+            if (!guardPanelAction()) return;
+            long now = System.currentTimeMillis();
+            if (!approveConfirmArmed || now - approveConfirmAt > 6000) {
+                approveConfirmArmed = true;
+                approveConfirmAt = now;
+                Toast.makeText(this,
+                        "Memeriksa " + store.accounts.size()
+                                + " akun satu per satu di latar. "
+                                + "Kartu sensitif dilewati. Ketuk lagi "
+                                + "untuk jalan.",
+                        Toast.LENGTH_LONG).show();
+                togglePanel();
+                togglePanel();
+                return;
+            }
+            approveConfirmArmed = false;
+            panelAction("approve_all", true);
+        });
+        col.addView(big, Ui.matchWrap());
+        return col;
+    }
+
+    private void panelAction(String action, boolean closeAfter) {
+        Intent intent = new Intent(this, MainActivity.class);
+        intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK
+                | Intent.FLAG_ACTIVITY_SINGLE_TOP);
+        intent.putExtra("panelAction", action);
+        startActivity(intent);
+        if (closeAfter) closePanel();
+    }
+
+    private View actionGrid() {
+        LinearLayout col = Ui.column(this);
+        String[][] actions = {
+                {"⟳ Muat Ulang", "reload"},
+                {"⌂ Beranda", "home"},
+                {"📣 Broadcast", "broadcast"},
+                {"💬 Muse Talk", "team"},
+                {"🔥 Panaskan sesi", "warmup"},
+                {"⚙ Pengaturan", "settings"},
+        };
+        for (int i = 0; i < actions.length; i += 2) {
+            LinearLayout row = Ui.row(this);
+            row.setPadding(0, Ui.dp(this, 6), 0, 0);
+            for (int j = i; j < Math.min(i + 2, actions.length); j++) {
+                final String action = actions[j][1];
+                MaterialButton b = smallButton(actions[j][0]);
+                b.setOnClickListener(v -> {
+                    if (!guardPanelAction()) return;
+                    // Muat ulang + panaskan jalan di latar tanpa
+                    // mengubah layar; sisanya membuka app.
+                    boolean background = "reload".equals(action)
+                            || "warmup".equals(action);
+                    panelAction(action, !background);
+                    if (background) {
+                        togglePanel();
+                        togglePanel();
+                    }
+                });
+                if (j > i) {
+                    LinearLayout.LayoutParams lp = Ui.weight();
+                    lp.leftMargin = Ui.dp(this, 8);
+                    b.setLayoutParams(lp);
+                    row.addView(b);
+                } else {
+                    row.addView(b, Ui.weight());
+                }
+            }
+            col.addView(row);
+        }
+        return col;
+    }
+
+    // Otomasi ringkas semua akun: field Store yang sama dengan
+    // pengaturan per akun, state jujur ON/sebagian/OFF.
+    private String quickState(String key) {
+        store = new Store(this);
+        if (store.accounts.isEmpty()) return "OFF";
+        int n = 0;
+        for (Store.Account a : store.accounts) {
+            boolean on;
+            switch (key) {
+                case "approve": on = a.autoApprove; break;
+                case "choice": on = !"off".equals(a.autoChoiceMode); break;
+                case "continue": on = a.autoContinue; break;
+                case "retry": on = a.autoRetry; break;
+                case "guard": on = a.guardSensitive; break;
+                case "webperm": on = "muse".equals(a.webPermissionMode); break;
+                default: on = false; break;
+            }
+            if (on) n++;
+        }
+        if (n == 0) return "OFF";
+        return n == store.accounts.size() ? "ON" : "sebagian";
+    }
+
+    private void toggleAll(String key) {
+        store = new Store(this);
+        if (store.accounts.isEmpty()) return;
+        boolean turnOn = !"ON".equals(quickState(key));
+        for (Store.Account a : store.accounts) {
+            switch (key) {
+                case "approve": a.autoApprove = turnOn; break;
+                case "choice": a.autoChoiceMode = turnOn ? "safe" : "off"; break;
+                case "continue": a.autoContinue = turnOn; break;
+                case "retry": a.autoRetry = turnOn; break;
+                case "guard": a.guardSensitive = turnOn; break;
+                case "webperm":
+                    a.webPermissionMode = turnOn ? "muse" : "ask";
+                    break;
+                default: break;
+            }
+        }
+        store.saveAccounts();
+        Toast.makeText(this, "Otomasi " + key + " "
+                + (turnOn ? "aktif" : "mati") + " untuk semua "
+                + store.accounts.size() + " akun"
+                + ("guard".equals(key) && !turnOn
+                        ? ". Hati-hati: guard sensitif mati." : "."),
+                Toast.LENGTH_LONG).show();
+    }
+
+    private View automationQuick() {
+        LinearLayout col = Ui.column(this);
+        TextView title = Ui.text(this, "Otomasi ringkas — semua akun",
+                13, pal.text, true);
+        title.setPadding(0, Ui.dp(this, 12), 0, Ui.dp(this, 2));
+        col.addView(title);
+        String[][] rows = {
+                {"approve", "Auto-approve"},
+                {"choice", "Auto-choice"},
+                {"continue", "Auto-lanjut"},
+                {"retry", "Auto-retry"},
+                {"guard", "Guard sensitif"},
+                {"webperm", "Izin browser"},
+        };
+        for (int i = 0; i < rows.length; i += 2) {
+            LinearLayout row = Ui.row(this);
+            row.setPadding(0, Ui.dp(this, 6), 0, 0);
+            for (int j = i; j < Math.min(i + 2, rows.length); j++) {
+                final String key = rows[j][0];
+                MaterialButton b = smallButton(
+                        rows[j][1] + ": " + quickState(key));
+                b.setOnClickListener(v -> {
+                    if (!guardPanelAction()) return;
+                    toggleAll(key);
+                    togglePanel();
+                    togglePanel();
+                });
+                if (j > i) {
+                    LinearLayout.LayoutParams lp = Ui.weight();
+                    lp.leftMargin = Ui.dp(this, 8);
+                    b.setLayoutParams(lp);
+                    row.addView(b);
+                } else {
+                    row.addView(b, Ui.weight());
+                }
+            }
+            col.addView(row);
+        }
+        return col;
     }
 
     private String autoLabel() {

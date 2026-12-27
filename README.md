@@ -1,4 +1,4 @@
-# My Muses v4.0.3
+# My Muses v4.2.0
 
 Manajer multi-akun Muse untuk Android. Tiap akun punya tab WebView dengan
 sesi login terisolasi, jadi pindah akun tidak perlu login ulang.
@@ -6,6 +6,49 @@ sesi login terisolasi, jadi pindah akun tidak perlu login ulang.
 Package baru `id.jek.museng` — bisa dipasang berdampingan dengan
 museng-switcher lama (`org.museswitcher.plus`) untuk dibandingkan.
 Karena package berbeda, akun perlu login sekali lagi di app ini.
+
+- **Panel melayang + satu tombol semua izin (v4.2.0):** bubble
+  membuka panel berisi ringkasan nyata (akun, sesi aktif n/maks,
+  izin menunggu — tanpa persen token palsu), tombol besar
+  **Setujui semua izin** (juga di HUB tab Tim), grid aksi
+  (Muat Ulang, Beranda, Broadcast, Muse Talk, Panaskan sesi,
+  Pengaturan), dan **Otomasi ringkas** semua akun: auto-approve,
+  auto-choice, auto-lanjut, auto-retry, guard sensitif, izin
+  browser. Setujui semua izin memeriksa akun satu per satu di
+  latar (pending diketahui dulu, lalu tab hangat, lalu akun
+  tidur dibuka bergiliran dalam batas preset), menyetujui kartu
+  di chat yang termuat tanpa pindah akun, melewati kartu
+  sensitif, dengan progres, Stop, timeout per akun, dan log
+  hasil per akun di Ruang Tim. Chat lain yang belum termuat di
+  tab akun tidak bisa diproses dan dinyatakan apa adanya.
+  Tidak ada Bank API Key: app tidak menyimpan API key; diganti
+  aksi nyata Pengaturan.
+- **Izin browser otomatis per akun (v4.2.0):** mode Tanya dulu
+  (default aman) / Izinkan muse.ai saja / Tolak semua untuk
+  mic/kamera. Situs selain muse.ai selalu ditanya dengan nama
+  origin. Lokasi selalu ditolak; notifikasi web tidak punya
+  jalur izin di WebView Android. Keputusan dicatat di Ruang Tim.
+- **Perbaikan crash pohon view (v4.1.1):** konstruktor CardLayout
+  lama membuat kolom isi kartu menambahkan dirinya sendiri
+  (siklus inner > inner) lewat delegasi virtual
+  `ViewGroup.addView(View, LayoutParams)` ke override addView —
+  itulah StackOverflowError `resetResolvedLayoutDirection` di
+  v4.0.4. Kini konstruktor memakai `super.addView(inner, -1, …)`,
+  semua pemindahan view yang dipakai ulang lewat helper `attach()`
+  anti-siklus (penolakan dicatat ke CrashLog), render tidak
+  reentrant, dan invariant kedalaman/siklus pohon diperiksa
+  setelah tiap render. Fitur HUB v4.1.0 tidak berubah; v4.1.0
+  sendiri tidak dirilis.
+- **HUB skala besar (v4.1.0):** Menara Tim di tab Tim jadi HUB —
+  statistik akun/online/bekerja/antrean, panel per akun
+  (Tidur/Online/Bekerja/Perlu login), tombol **Panaskan sesi**
+  (warming up bergiliran satu per satu, bisa dibatalkan). Jumlah
+  akun tidak dibatasi; sesi WebView aktif dibatasi preset
+  Hemat 2 / Seimbang 3 (default) / Kencang 5 / Maks 8 di
+  Pengaturan (peringatan RAM untuk 5/8). Eviction LRU hanya
+  membuang tab idle; akun aktif/bekerja tidak pernah dibuang —
+  akun baru antre dengan pesan jelas bila semua slot dipakai
+  akun yang bekerja.
 
 ## Yang diperbaiki dari v1.1.0
 
@@ -173,7 +216,7 @@ Karena package berbeda, akun perlu login sekali lagi di app ini.
 ## Build
 
 `./build-manual.sh` (javac + aapt2 + d8 + apksigner, tanpa Gradle daemon)
-menghasilkan `~/workspace/your_files/MyMuses-v4.0.3.apk` dan menjalankan `tests/verify-apk.py` di akhir build.
+menghasilkan `~/workspace/your_files/MyMuses-v4.2.0.apk` dan menjalankan `tests/verify-apk.py` di akhir build.
 Dependensi AndroidX/Material diunduh dari Maven resmi oleh
 `build-manual.py` (daftar pin hasil resolusi Gradle) dan resource
 library digabung `merge-res.py`, setara build Gradle/CI.

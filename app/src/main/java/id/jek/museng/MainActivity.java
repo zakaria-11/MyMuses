@@ -156,6 +156,12 @@ public class MainActivity extends AppCompatActivity {
     private boolean navSyncing;
     private FrameLayout overlayRoot;
     private FrameLayout lockRoot;
+    // Render tidak boleh reentrant: render() di tengah renderInternal()
+    // (listener/watcher/callback sinkron) akan melepas pohon yang
+    // sedang dibangun. Permintaan render saat rendering diantrekan
+    // dan dijalankan sekali setelah render berjalan selesai.
+    private boolean rendering;
+    private boolean renderQueued;
 
     private boolean multiProfile;
     // H4: no single shared bridge token. Each account WebView gets its
@@ -166,7 +172,21 @@ public class MainActivity extends AppCompatActivity {
     /** Warm account tabs, access-ordered for LRU eviction. */
     private final LinkedHashMap<String, WebView> pool =
             new LinkedHashMap<>(16, 0.75f, true);
+    private final java.util.HashMap<String, Boolean> pendingApprovalByAccount =
+            new java.util.HashMap<>();
     private String activeAccountId;
+
+    // HUB skala besar (v4.1.0): akun tidak dibatasi, sesi WebView
+    // aktif dibatasi preset. Akun baru yang tidak kebagian slot
+    // (semua slot dipakai akun bekerja) antre di sini, bukan crash
+    // dan bukan membuang kerja orang.
+    private final java.util.ArrayDeque<String> pendingOpenQueue =
+            new java.util.ArrayDeque<>();
+    // Warming up: panaskan sesi bergiliran satu per satu di latar.
+    private boolean warmUpRunning;
+    private int warmUpSession;
+    private final List<String> warmUpQueue = new ArrayList<>();
+    private String warmUpStatus = "";
 
     // Browser-screen live views (rebuilt per render).
     private TextView browserStatus;
@@ -291,9 +311,13 @@ public class MainActivity extends AppCompatActivity {
 
         rootFrame = new FrameLayout(this);
         rootFrame.setFilterTouchesWhenObscured(true);
+        // Arah layout ditetapkan sekali di akar; perubahan konfigurasi
+        // tidak lagi memicu resetResolvedLayoutDirection berantai
+        // dari decor ke seluruh pohon.
+        rootFrame.setLayoutDirection(View.LAYOUT_DIRECTION_LOCALE);
         wallpaperView = loadWallpaperView();
         if (wallpaperView != null) {
-            rootFrame.addView(wallpaperView, new FrameLayout.LayoutParams(
+            attach(rootFrame, wallpaperView, new FrameLayout.LayoutParams(
                     ViewGroup.LayoutParams.MATCH_PARENT,
                     ViewGroup.LayoutParams.MATCH_PARENT));
         }
@@ -302,7 +326,7 @@ public class MainActivity extends AppCompatActivity {
         // of freezing when detached. Alpha 0 + opaque UI above hides them.
         webHost = new FrameLayout(this);
         webHost.setAlpha(0f);
-        rootFrame.addView(webHost, new FrameLayout.LayoutParams(
+        attach(rootFrame, webHost, new FrameLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
         LinearLayout root = Ui.column(this);
         rootLinear = root;
@@ -310,11 +334,11 @@ public class MainActivity extends AppCompatActivity {
         root.setClickable(true);
         content = new FrameLayout(this);
         content.setClickable(true);
-        root.addView(content, new LinearLayout.LayoutParams(
+        attach(root, content, new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f));
         bottomNav = buildBottomNav();
-        root.addView(bottomNav, Ui.matchWrap());
-        rootFrame.addView(root, new FrameLayout.LayoutParams(
+        attach(root, bottomNav, Ui.matchWrap());
+        attach(rootFrame, root, new FrameLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
         WindowCompat.setDecorFitsSystemWindows(getWindow(), false);
         setContentView(rootFrame);
@@ -495,12 +519,23 @@ public class MainActivity extends AppCompatActivity {
             // reply is settling (idle) so polling keeps working.
             boolean discTarget = discussionRunning
                     && e.getKey().equals(discCurrentAccountId);
+            // v4.1.2: a parked tab with automation on must keep its
+            // JS timers alive, otherwise the bridge scan freezes
+            // the moment the account goes idle and an approval card
+            // is only handled after the chat is reopened. Renderer
+            // priority stays waived; only the pause is lifted.
+            boolean automationOn = (a != null && anyAutomation(a))
+                    || e.getKey().equals(approveAllCurrentId);
             WebView wv = e.getValue();
             try {
                 if (active || working || discTarget) {
                     wv.onResume();
                     wv.setRendererPriorityPolicy(
                             WebView.RENDERER_PRIORITY_IMPORTANT, false);
+                } else if (automationOn) {
+                    wv.onResume();
+                    wv.setRendererPriorityPolicy(
+                            WebView.RENDERER_PRIORITY_WAIVED, false);
                 } else {
                     wv.onPause();
                     wv.setRendererPriorityPolicy(
@@ -520,6 +555,11 @@ public class MainActivity extends AppCompatActivity {
 
     private void handleOpenIntent(Intent intent) {
         if (intent == null) return;
+        String panelAction = intent.getStringExtra("panelAction");
+        if (panelAction != null) {
+            handlePanelAction(panelAction);
+            return;
+        }
         String accountId = intent.getStringExtra("openAccountId");
         if (accountId == null) return;
         String fill = intent.getStringExtra("fillText");
@@ -544,6 +584,64 @@ public class MainActivity extends AppCompatActivity {
         }
         openAccount(accountId);
         if (fill != null && !fill.isEmpty()) tryFillPending();
+    }
+
+    /** Aksi panel melayang (v4.2.0). PIN dicek ulang di sini:
+     *  intent dari bubble tidak boleh melewati kunci. Aksi latar
+     *  (setujui semua, muat ulang, panaskan) tidak mengubah layar
+     *  yang sedang dilihat Aja. */
+    private void handlePanelAction(String action) {
+        if (store.hasPin() && store.pinCurrentlyLocked()) {
+            locked = true;
+            showLockScreen();
+            return;
+        }
+        if (locked || crashScreenShown) return;
+        switch (action) {
+            case "approve_all":
+                // Panel sudah konfirmasi dua ketuk.
+                startApproveAll();
+                break;
+            case "approve_all_stop":
+                stopApproveAll(true);
+                break;
+            case "reload": {
+                String id = activeAccountId != null
+                        ? activeAccountId : store.lastAccountId();
+                WebView wv = id == null ? null : pool.get(id);
+                if (wv != null) {
+                    wv.reload();
+                    toast("Memuat ulang akun aktif…");
+                } else {
+                    toast("Belum ada sesi aktif untuk dimuat ulang.");
+                }
+                break;
+            }
+            case "warmup":
+                startWarmUp();
+                break;
+            case "home":
+                screen = Screen.TEAM;
+                render();
+                break;
+            case "team":
+                screen = Screen.TEAM;
+                render();
+                break;
+            case "broadcast":
+                showBroadcastDialog("");
+                break;
+            case "settings":
+                screen = Screen.SETTINGS;
+                render();
+                break;
+            case "accounts":
+                screen = Screen.ACCOUNTS;
+                render();
+                break;
+            default:
+                break;
+        }
     }
 
     private void processPendingOpenIntent() {
@@ -616,7 +714,7 @@ public class MainActivity extends AppCompatActivity {
         }
         wallpaperView = loadWallpaperView();
         if (wallpaperView != null) {
-            rootFrame.addView(wallpaperView, 0,
+            attach(rootFrame, wallpaperView, 0,
                     new FrameLayout.LayoutParams(
                             ViewGroup.LayoutParams.MATCH_PARENT,
                             ViewGroup.LayoutParams.MATCH_PARENT));
@@ -812,8 +910,122 @@ public class MainActivity extends AppCompatActivity {
     // Navigation shell
     // ------------------------------------------------------------------
 
+
+    // ------------------------------------------------------------------
+    // Guard pohon view (v4.1.1): satu-satunya jalur memindahkan view
+    // yang dipakai ulang (WebView pool, overlay, lock, wallpaper,
+    // layar content) adalah attach() di bawah ini.
+
+    /** Adaptasi View -> ViewTreeGuard.Node dengan cache identitas,
+     *  supaya siklus asli terdeteksi sebagai node yang sama. */
+    private ViewTreeGuard.Node nodeOf(
+            View v, java.util.IdentityHashMap<View, ViewTreeGuard.Node> cache) {
+        ViewTreeGuard.Node existing = cache.get(v);
+        if (existing != null) return existing;
+        ViewTreeGuard.Node node = new ViewTreeGuard.Node() {
+            @Override
+            public java.util.List<ViewTreeGuard.Node> children() {
+                java.util.List<ViewTreeGuard.Node> out = new ArrayList<>();
+                if (v instanceof ViewGroup) {
+                    ViewGroup g = (ViewGroup) v;
+                    for (int i = 0; i < g.getChildCount(); i++) {
+                        out.add(nodeOf(g.getChildAt(i), cache));
+                    }
+                }
+                return out;
+            }
+
+            @Override
+            public ViewTreeGuard.Node parent() {
+                return v.getParent() instanceof View
+                        ? nodeOf((View) v.getParent(), cache) : null;
+            }
+        };
+        cache.put(v, node);
+        return node;
+    }
+
+    /**
+     * Pasang child ke parent dengan aman dan idempoten:
+     * - child yang sudah di parent yang sama: tidak diapa-apakan;
+     * - child berparent lain: dilepas dulu dari parent lama;
+     * - child adalah parent itu sendiri / ancestor parent: DITOLAK
+     *   dan dicatat ke CrashLog (tidak ditelan diam-diam), karena
+     *   itulah siklus yang membuat resetResolvedLayoutDirection
+     *   rekursi tanpa henti (crash v4.0.4). addView biasa hanya
+     *   menolak child yang masih berparent, jadi ancestor yang
+     *   sudah terlepas lolos tanpa guard ini.
+     */
+    private boolean attach(ViewGroup parent, View child,
+                           ViewGroup.LayoutParams params) {
+        return attach(parent, child, -1, params);
+    }
+
+    private boolean attach(ViewGroup parent, View child) {
+        return attach(parent, child, -1, null);
+    }
+
+    private boolean attach(ViewGroup parent, View child, int index,
+                           ViewGroup.LayoutParams params) {
+        if (parent == null || child == null) {
+            CrashLog.record(this, "attach/null",
+                    new IllegalStateException("attach parent=" + parent
+                            + " child=" + child));
+            return false;
+        }
+        java.util.IdentityHashMap<View, ViewTreeGuard.Node> cache =
+                new java.util.IdentityHashMap<>();
+        if (ViewTreeGuard.isAncestorOrSelf(
+                nodeOf(child, cache), nodeOf(parent, cache))) {
+            CrashLog.record(this, "attach/siklus-ditolak",
+                    new IllegalStateException("Menolak addView siklik: child="
+                            + child.getClass().getSimpleName()
+                            + " parent=" + parent.getClass().getSimpleName()
+                            + " screen=" + screen));
+            return false;
+        }
+        if (child.getParent() == parent) return true;
+        if (child.getParent() instanceof ViewGroup) {
+            ((ViewGroup) child.getParent()).removeView(child);
+        }
+        if (params != null) parent.addView(child, index, params);
+        else if (index >= 0) parent.addView(child, index);
+        else parent.addView(child);
+        return true;
+    }
+
+    /**
+     * Invariant setelah render: pohon rootFrame tidak siklik dan
+     * kedalamannya wajar (maks 64; pohon normal kita ~15). Inspeksi
+     * iteratif, jadi aman justru pada pohon yang rusak. Pelanggaran
+     * dicatat dan ditampilkan sebagai layar error, bukan dibiarkan
+     * meledak nanti di traversal layout sebagai SOE tak tertangkap.
+     */
+    private void verifyViewTree() {
+        if (rootFrame == null) return;
+        java.util.IdentityHashMap<View, ViewTreeGuard.Node> cache =
+                new java.util.IdentityHashMap<>();
+        ViewTreeGuard.Result r =
+                ViewTreeGuard.inspect(nodeOf(rootFrame, cache));
+        if (!r.ok(64)) {
+            IllegalStateException e = new IllegalStateException(
+                    "Pohon view rusak: cycle=" + r.cycle
+                            + " maxDepth=" + r.maxDepth
+                            + " nodes=" + r.nodeCount + " screen=" + screen);
+            CrashLog.record(this, "verifyViewTree", e);
+            showCrashScreen(CrashLog.format("verifyViewTree", e));
+        }
+    }
+
     private void render() {
         if (crashScreenShown) return;
+        if (rendering) {
+            // Render reentrant tidak dijalankan di tengah pohon yang
+            // sedang dibangun; diantrekan sekali saja.
+            renderQueued = true;
+            return;
+        }
+        rendering = true;
         try {
             renderInternal();
         } catch (Throwable t) {
@@ -822,6 +1034,12 @@ public class MainActivity extends AppCompatActivity {
             // dan jangan ditelan diam-diam tanpa jejak.
             CrashLog.record(this, "render/" + screen, t);
             showCrashScreen(CrashLog.format("render/" + screen, t));
+        } finally {
+            rendering = false;
+        }
+        if (renderQueued && !crashScreenShown) {
+            renderQueued = false;
+            render();
         }
     }
 
@@ -841,17 +1059,24 @@ public class MainActivity extends AppCompatActivity {
                 }
             } catch (Throwable ignored) { }
         }
+        // Render idempoten: container stabil (rootFrame/root/content)
+        // dibuat sekali di onCreate dan tidak pernah ditugaskan ulang
+        // ke descendant; render hanya mengganti isi content.
         content.removeAllViews();
         bottomNav.setVisibility(screen == Screen.BROWSER ? View.GONE : View.VISIBLE);
         refreshBottomNav();
+        View screenView;
         switch (screen) {
-            case ACCOUNTS: content.addView(renderAccounts()); break;
-            case TEAM: content.addView(renderTeam()); break;
-            case PROMPTS: content.addView(renderPrompts()); break;
-            case SETTINGS: content.addView(renderSettings()); break;
-            case BROWSER: content.addView(renderBrowser()); break;
+            case TEAM: screenView = renderTeam(); break;
+            case PROMPTS: screenView = renderPrompts(); break;
+            case SETTINGS: screenView = renderSettings(); break;
+            case BROWSER: screenView = renderBrowser(); break;
+            case ACCOUNTS:
+            default: screenView = renderAccounts(); break;
         }
+        attach(content, screenView);
         applyTabPowerPolicy();
+        verifyViewTree();
     }
 
     /** Keep warm tabs attached (behind the UI) so their JS keeps running. */
@@ -859,11 +1084,8 @@ public class MainActivity extends AppCompatActivity {
         if (webHost == null) return;
         for (WebView wv : pool.values()) {
             if (wv.getParent() == webHost) continue;
-            if (wv.getParent() instanceof ViewGroup) {
-                ((ViewGroup) wv.getParent()).removeView(wv);
-            }
             wv.clearFocus();
-            webHost.addView(wv, new FrameLayout.LayoutParams(
+            attach(webHost, wv, new FrameLayout.LayoutParams(
                     ViewGroup.LayoutParams.MATCH_PARENT,
                     ViewGroup.LayoutParams.MATCH_PARENT));
         }
@@ -966,8 +1188,27 @@ public class MainActivity extends AppCompatActivity {
         return t;
     }
 
-    /** Kartu standar MaterialCardView; addView diteruskan ke
-     *  kolom isi di dalamnya supaya pemanggil tetap sederhana. */
+    /**
+     * Kartu standar MaterialCardView; addView diteruskan ke kolom
+     * isi di dalamnya supaya pemanggil tetap sederhana.
+     *
+     * AKAR CRASH v4.0.4 (StackOverflowError
+     * resetResolvedLayoutDirection): konstruktor lama memanggil
+     * super.addView(inner, params). ViewGroup.addView(View,
+     * LayoutParams) meneruskan secara VIRTUAL ke
+     * addView(child, -1, params) — override di kelas ini — sehingga
+     * yang berjalan adalah inner.addView(inner, params): inner
+     * menambahkan dirinya sendiri dan pohon menjadi siklik
+     * (inner > inner > ...), sekaligus isi kartu tidak pernah masuk
+     * pohon window. CardView/MaterialCardView/FrameLayout tidak
+     * meng-override addView, jadi tidak ada yang memutus rantai itu.
+     *
+     * Perbaikan: konstruktor memakai super.addView(inner, -1, params)
+     * (varian 3-argumen ViewGroup langsung ke addViewInner, tanpa
+     * delegasi virtual), dan override addView di bawah menolak
+     * child siklik (kartu ini sendiri / inner / ancestor inner)
+     * lewat attach() yang mencatat penolakan ke CrashLog.
+     */
     private final class CardLayout extends MaterialCardView {
         private final LinearLayout inner;
 
@@ -983,23 +1224,23 @@ public class MainActivity extends AppCompatActivity {
                     Ui.dp(MainActivity.this, 12),
                     Ui.dp(MainActivity.this, 14),
                     Ui.dp(MainActivity.this, 12));
-            super.addView(inner, new FrameLayout.LayoutParams(
+            super.addView(inner, -1, new FrameLayout.LayoutParams(
                     ViewGroup.LayoutParams.MATCH_PARENT,
                     ViewGroup.LayoutParams.WRAP_CONTENT));
         }
 
         @Override
-        public void addView(View child) { inner.addView(child); }
+        public void addView(View child) { attach(inner, child); }
 
         @Override
         public void addView(View child, ViewGroup.LayoutParams params) {
-            inner.addView(child, params);
+            attach(inner, child, params);
         }
 
         @Override
         public void addView(View child, int index,
                             ViewGroup.LayoutParams params) {
-            inner.addView(child, index, params);
+            attach(inner, child, index, params);
         }
     }
 
@@ -1193,7 +1434,7 @@ public class MainActivity extends AppCompatActivity {
                 Gravity.CENTER));
         lockRoot = lock;
         applySystemBarInsets(lock);
-        rootFrame.addView(lock, new FrameLayout.LayoutParams(
+        attach(rootFrame, lock, new FrameLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
         pin.requestFocus();
     }
@@ -1372,7 +1613,7 @@ public class MainActivity extends AppCompatActivity {
         public void onBindViewHolder(Holder holder, int position) {
             FrameLayout host = (FrameLayout) holder.itemView;
             host.removeAllViews();
-            host.addView(accountCard(items.get(position)));
+            attach(host, accountCard(items.get(position)));
         }
 
         @Override
@@ -1553,6 +1794,40 @@ public class MainActivity extends AppCompatActivity {
                 "Otomasi berhenti untuk pembayaran, hapus permanen, kata sandi, "
                         + "kode verifikasi, dan lokasi.",
                 a.guardSensitive, v -> { a.guardSensitive = v; store.saveAccounts(); }));
+        TextView webPermTitle = Ui.text(this,
+                "Izin browser/situs (mic/kamera)", 15, pal.text, false);
+        webPermTitle.setPadding(0, Ui.dp(this, 12), 0, 0);
+        col.addView(webPermTitle);
+        col.addView(Ui.text(this,
+                "Tanya dulu = selalu dialog. Izinkan muse.ai saja = "
+                        + "mic/kamera otomatis hanya untuk Muse, situs "
+                        + "lain tetap ditanya. Tolak semua = tidak pernah "
+                        + "diberi. Lokasi selalu ditolak; notifikasi web "
+                        + "tidak punya jalur izin di WebView Android.",
+                12, pal.muted, false));
+        RadioGroup webPermMode = new RadioGroup(this);
+        MaterialRadioButton wpAsk = radio("Tanya dulu (aman)",
+                "ask".equals(a.webPermissionMode));
+        MaterialRadioButton wpMuse = radio("Izinkan muse.ai saja",
+                "muse".equals(a.webPermissionMode));
+        MaterialRadioButton wpDeny = radio("Tolak semua",
+                "deny".equals(a.webPermissionMode));
+        webPermMode.addView(wpAsk);
+        webPermMode.addView(wpMuse);
+        webPermMode.addView(wpDeny);
+        wpAsk.setOnClickListener(v -> {
+            a.webPermissionMode = "ask"; store.saveAccounts();
+        });
+        wpMuse.setOnClickListener(v -> {
+            a.webPermissionMode = "muse"; store.saveAccounts();
+            toastLong("Mic/kamera otomatis hanya untuk muse.ai di akun "
+                    + a.name + ". Situs lain tetap ditanya.");
+        });
+        wpDeny.setOnClickListener(v -> {
+            a.webPermissionMode = "deny"; store.saveAccounts();
+        });
+        col.addView(webPermMode);
+
         col.addView(switchRow("Layar tetap menyala saat Muse bekerja",
                 "Hanya saat akun ini terbuka dan sedang bekerja.",
                 a.keepAwake, v -> {
@@ -2166,33 +2441,71 @@ public class MainActivity extends AppCompatActivity {
         col.addView(linkCard);
 
         // --- Tabs & notifications ---
-        col.addView(sectionTitle("TAB & NOTIFIKASI"));
+        col.addView(sectionTitle("SESI AKTIF & NOTIFIKASI"));
         CardLayout tabCard = card();
-        LinearLayout warmRow = Ui.row(this);
-        LinearLayout warmTexts = Ui.column(this);
-        warmTexts.addView(Ui.text(this, "Tab akun aktif di latar", 15, pal.text, false));
-        warmTexts.addView(Ui.text(this,
-                "Tab yang tetap hidup tanpa reload. Makin banyak makin berat di RAM; "
-                        + "3 pas untuk HP 3-4 GB.",
-                12, pal.muted, false));
-        warmRow.addView(warmTexts, Ui.weight());
-        MaterialButton minus = ghostButton("−");
-        TextView warmVal = Ui.text(this, String.valueOf(effectiveMaxWarm()), 16, pal.text, true);
-        warmVal.setPadding(Ui.dp(this, 10), 0, Ui.dp(this, 10), 0);
-        MaterialButton plus = ghostButton("+");
-        minus.setOnClickListener(v -> {
-            store.setMaxWarmTabs(Math.max(1, store.maxWarmTabs() - 1));
-            evictWarmTabs();
-            render();
-        });
-        plus.setOnClickListener(v -> {
-            store.setMaxWarmTabs(Math.min(5, store.maxWarmTabs() + 1));
-            render();
-        });
-        warmRow.addView(minus);
-        warmRow.addView(warmVal);
-        warmRow.addView(plus);
-        tabCard.addView(warmRow);
+        tabCard.addView(Ui.text(this, "Sesi aktif maksimum", 15, pal.text, false));
+        TextView warmDesc = Ui.text(this,
+                "Jumlah akun yang sesinya tetap hidup sekaligus (HUB). "
+                        + "Jumlah akun tidak dibatasi; yang dibatasi hanya "
+                        + "WebView aktif agar RAM aman. Tiap sesi aktif "
+                        + "memakai RAM halaman Muse (puluhan MB). Untuk "
+                        + "HP 3-4 GB, Seimbang 3 paling aman; Kencang 5 "
+                        + "dan Maks 8 bisa membuat HP kelas bawah berat "
+                        + "atau app dibunuh sistem."
+                        + (multiProfile ? ""
+                                : " Perangkat ini mode kompatibilitas: "
+                                        + "efektif 1 sesi aktif."),
+                12, pal.muted, false);
+        warmDesc.setPadding(0, Ui.dp(this, 4), 0, Ui.dp(this, 6));
+        tabCard.addView(warmDesc);
+        RadioGroup warmGroup = new RadioGroup(this);
+        for (int i = 0; i < SessionPoolPolicy.PRESETS.length; i++) {
+            final int value = SessionPoolPolicy.PRESETS[i];
+            String label = SessionPoolPolicy.PRESET_NAMES[i] + " — " + value
+                    + " sesi aktif"
+                    + (value == SessionPoolPolicy.DEFAULT ? " (default)" : "")
+                    + (SessionPoolPolicy.needsRamWarning(value)
+                            ? " · RAM besar" : "");
+            MaterialRadioButton rb = radio(label, store.maxWarmTabs() == value);
+            rb.setOnClickListener(v -> {
+                if (store.maxWarmTabs() == value) return;
+                Runnable apply = () -> {
+                    store.setMaxWarmTabs(value);
+                    // Turunkan batas: tab idle berlebih dibuang rapi
+                    // (yang bekerja tidak disentuh). Naikkan batas:
+                    // tidak membuka apa pun otomatis.
+                    evictWarmTabs();
+                    processPendingOpens();
+                    toast("Sesi aktif maksimum: "
+                            + SessionPoolPolicy.presetLabel(value));
+                    render();
+                };
+                if (SessionPoolPolicy.needsRamWarning(value)) {
+                    dialog("Peringatan RAM")
+                            .setMessage(value + " sesi WebView aktif bisa "
+                                    + "memakai RAM sangat besar. Di HP "
+                                    + "kelas menengah-bawah ini berisiko "
+                                    + "lemot atau app dibunuh sistem. "
+                                    + "Tetap pakai preset ini?")
+                            .setPositiveButton("Tetap pakai", (d, w) -> apply.run())
+                            .setNegativeButton("Batal", (d, w) -> render())
+                            .show();
+                } else {
+                    apply.run();
+                }
+            });
+            warmGroup.addView(rb);
+        }
+        tabCard.addView(warmGroup);
+        if (SessionPoolPolicy.presetIndex(store.maxWarmTabs()) < 0) {
+            TextView legacy = Ui.text(this,
+                    "Nilai saat ini " + store.maxWarmTabs()
+                            + " (pengaturan lama, tetap berlaku sampai "
+                            + "kamu memilih preset di atas).",
+                    12, pal.muted, false);
+            legacy.setPadding(0, Ui.dp(this, 6), 0, 0);
+            tabCard.addView(legacy);
+        }
         if (Build.VERSION.SDK_INT >= 33
                 && checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS)
                         != PackageManager.PERMISSION_GRANTED) {
@@ -2447,7 +2760,7 @@ public class MainActivity extends AppCompatActivity {
 
         LinearLayout updateRow = Ui.row(this);
         updateRow.setPadding(0, Ui.dp(this, 14), 0, 0);
-        updateRow.addView(Ui.text(this, "Versi terpasang: 4.0.3", 14, pal.text, false),
+        updateRow.addView(Ui.text(this, "Versi terpasang: 4.2.0", 14, pal.text, false),
                 Ui.weight());
         MaterialButton updateBtn = ghostButton("Cek update");
         updateBtn.setOnClickListener(v -> checkForUpdate());
@@ -2566,7 +2879,7 @@ public class MainActivity extends AppCompatActivity {
         col.addView(backupCard);
 
         TextView about = Ui.text(this,
-                "My Muses v4.0.3 · "
+                "My Muses v4.2.0 \u00b7 "
                         + (multiProfile ? "isolasi MULTI_PROFILE aktif"
                                         : "mode kompatibilitas cookie terenkripsi")
                         + "\nApp ini membuka muse.ai di WebView per akun; "
@@ -2932,7 +3245,7 @@ public class MainActivity extends AppCompatActivity {
         }).start();
     }
 
-    private static final String CURRENT_VERSION = "4.0.3";
+    private static final String CURRENT_VERSION = "4.2.0";
 
     private void checkForUpdate() {
         if (updateCheckInFlight) {
@@ -3227,9 +3540,10 @@ public class MainActivity extends AppCompatActivity {
         LinearLayout col = Ui.column(this);
         col.addView(Ui.text(this, "Ruang Tim", 24, pal.text, true));
         TextView sub = Ui.text(this,
-                "Menara Tim: tiap akun satu lantai. Diskusi 2 akun membuat dua "
-                        + "Muse benar-benar saling membalas bergantian; pesan ruangan "
-                        + "biasa tetap diteruskan lewat antrean broadcast.",
+                "HUB Menara Tim: semua akun terpantau sekilas, sesi aktif "
+                        + "dibatasi preset agar RAM aman. Diskusi 2 akun membuat "
+                        + "dua Muse benar-benar saling membalas bergantian; pesan "
+                        + "ruangan biasa tetap diteruskan lewat antrean broadcast.",
                 13, pal.muted, false);
         sub.setPadding(0, Ui.dp(this, 4), 0, Ui.dp(this, 12));
         col.addView(sub);
@@ -3285,29 +3599,225 @@ public class MainActivity extends AppCompatActivity {
         if ("logged_out".equals(a.authState) || "needs_auth".equals(a.botState)) {
             return "● Perlu login";
         }
-        if ("authenticated".equals(a.authState)) return "● Siap";
-        return "● Belum dicek";
+        if (pool.containsKey(a.id)) {
+            return "authenticated".equals(a.authState)
+                    ? "● Online" : "● Online (belum dicek)";
+        }
+        if (pendingOpenQueue.contains(a.id)) return "◐ Antre slot sesi";
+        return "○ Tidur";
     }
 
-    private String lastTeamSnippet(String accountName) {
-        for (int i = team.messages.size() - 1; i >= 0; i--) {
-            TeamData.Message m = team.messages.get(i);
-            if (accountName.equals(m.author)) {
-                String t = m.text.replaceAll("\\s+", " ").trim();
-                return t.length() > 90 ? t.substring(0, 90) + "…" : t;
+    // ---- Otomasi ringkas (v4.2.0): jalan pintas semua akun ----
+    // Satu sumber kebenaran tetap Store per akun; panel melayang
+    // menulis field yang sama. State jujur: semua on / sebagian /
+    // semua off, tidak pernah mengklaim ON bila baru sebagian.
+
+    private String globalToggleState(java.util.function.Predicate<Store.Account> on) {
+        if (store.accounts.isEmpty()) return "OFF";
+        int n = 0;
+        for (Store.Account a : store.accounts) if (on.test(a)) n++;
+        if (n == 0) return "OFF";
+        return n == store.accounts.size() ? "ON" : "sebagian";
+    }
+
+    private View automationQuickSection() {
+        LinearLayout col = Ui.column(this);
+        TextView title = Ui.text(this, "Otomasi ringkas — semua akun",
+                14, pal.text, true);
+        title.setPadding(0, Ui.dp(this, 12), 0, Ui.dp(this, 4));
+        col.addView(title);
+        col.addView(Ui.text(this,
+                "Ketuk untuk menyalakan/mematikan di semua akun "
+                        + "sekaligus. Pengaturan per akun tetap ada di "
+                        + "menu akun. Pembayaran, hapus permanen, kata "
+                        + "sandi, dan kode verifikasi tidak pernah "
+                        + "otomatis.",
+                12, pal.muted, false));
+        String[][] rows = {
+                {"approve", "Auto-approve izin Muse"},
+                {"choice", "Auto-choice pilihan"},
+                {"continue", "Auto-lanjut"},
+                {"retry", "Auto-retry error"},
+                {"guard", "Guard sensitif"},
+                {"webperm", "Izin browser muse.ai"},
+        };
+        for (int i = 0; i < rows.length; i += 2) {
+            LinearLayout row = Ui.row(this);
+            row.setPadding(0, Ui.dp(this, 6), 0, 0);
+            for (int j = i; j < Math.min(i + 2, rows.length); j++) {
+                final String key = rows[j][0];
+                String state = automationQuickState(key);
+                MaterialButton b = ghostButton(rows[j][1] + ": " + state);
+                b.setOnClickListener(v -> {
+                    toggleAutomationAll(key);
+                    render();
+                });
+                if (j > i) {
+                    LinearLayout.LayoutParams lp = Ui.weight();
+                    lp.leftMargin = Ui.dp(this, 8);
+                    b.setLayoutParams(lp);
+                    row.addView(b);
+                } else {
+                    row.addView(b, Ui.weight());
+                }
+            }
+            col.addView(row);
+        }
+        return col;
+    }
+
+    private String automationQuickState(String key) {
+        switch (key) {
+            case "approve":
+                return globalToggleState(a -> a.autoApprove);
+            case "choice":
+                return globalToggleState(
+                        a -> !"off".equals(a.autoChoiceMode));
+            case "continue":
+                return globalToggleState(a -> a.autoContinue);
+            case "retry":
+                return globalToggleState(a -> a.autoRetry);
+            case "guard":
+                return globalToggleState(a -> a.guardSensitive);
+            case "webperm":
+                return globalToggleState(
+                        a -> "muse".equals(a.webPermissionMode));
+            default:
+                return "OFF";
+        }
+    }
+
+    /** Semua on -> matikan semua; selain itu nyalakan semua.
+     *  Guard sensitif dibalik dengan peringatan eksplisit. */
+    private void toggleAutomationAll(String key) {
+        if (store.accounts.isEmpty()) {
+            toast("Belum ada akun.");
+            return;
+        }
+        boolean turnOn = !"ON".equals(automationQuickState(key));
+        for (Store.Account a : store.accounts) {
+            switch (key) {
+                case "approve": a.autoApprove = turnOn; break;
+                case "choice":
+                    a.autoChoiceMode = turnOn ? "safe" : "off";
+                    break;
+                case "continue": a.autoContinue = turnOn; break;
+                case "retry": a.autoRetry = turnOn; break;
+                case "guard": a.guardSensitive = turnOn; break;
+                case "webperm":
+                    a.webPermissionMode = turnOn ? "muse" : "ask";
+                    break;
+                default: break;
             }
         }
-        return "";
+        store.saveAccounts();
+        applyTabPowerPolicy();
+        String label;
+        switch (key) {
+            case "approve": label = "Auto-approve izin"; break;
+            case "choice": label = "Auto-choice aman"; break;
+            case "continue": label = "Auto-lanjut"; break;
+            case "retry": label = "Auto-retry"; break;
+            case "guard": label = "Guard sensitif"; break;
+            case "webperm":
+                label = turnOn
+                        ? "Izin browser: mic/kamera otomatis muse.ai saja"
+                        : "Izin browser: tanya dulu";
+                break;
+            default: label = key; break;
+        }
+        toastLong(label + (turnOn ? " aktif" : " mati")
+                + " untuk semua " + store.accounts.size() + " akun."
+                + ("guard".equals(key) && !turnOn
+                        ? " Hati-hati: otomasi tidak lagi melewati "
+                                + "pembayaran/data sensitif."
+                        : ""));
     }
 
     private View towerCard() {
         CardLayout c = card();
-        c.addView(Ui.text(this, "Menara Tim", 16, pal.text, true));
+        c.addView(Ui.text(this, "HUB — Menara Tim", 16, pal.text, true));
+        TextView stats = Ui.text(this, hubStatsText(), 13, pal.text, false);
+        stats.setTag("hubStats");
+        stats.setPadding(0, Ui.dp(this, 4), 0, Ui.dp(this, 6));
+        c.addView(stats);
+        LinearLayout hubBtns = Ui.row(this);
+        MaterialButton warmBtn = primaryButton(
+                warmUpRunning ? "Batalkan warming up" : "Panaskan sesi");
+        warmBtn.setOnClickListener(v -> {
+            if (warmUpRunning) { stopWarmUp(true); render(); }
+            else startWarmUp();
+        });
+        hubBtns.addView(warmBtn, Ui.weight());
+        if (!pendingOpenQueue.isEmpty()) {
+            MaterialButton cancelQueue = ghostButton(
+                    "Batalkan antrean (" + pendingOpenQueue.size() + ")");
+            cancelQueue.setOnClickListener(v -> {
+                pendingOpenQueue.clear();
+                toast("Antrean buka akun dibatalkan");
+                render();
+            });
+            LinearLayout.LayoutParams clp = Ui.wrapWrap();
+            clp.leftMargin = Ui.dp(this, 8);
+            cancelQueue.setLayoutParams(clp);
+            hubBtns.addView(cancelQueue);
+        }
+        c.addView(hubBtns);
+        boolean approveRunning = approveAllSweep != null
+                && approveAllSweep.isRunning();
+        MaterialButton approveAllBtn = primaryButton(approveRunning
+                ? "Stop setujui semua izin"
+                : "✓ Setujui semua izin");
+        approveAllBtn.setOnClickListener(v -> {
+            if (approveAllSweep != null && approveAllSweep.isRunning()) {
+                stopApproveAll(true);
+                render();
+            } else {
+                confirmApproveAll();
+            }
+        });
+        LinearLayout.LayoutParams aalp = Ui.matchWrap();
+        aalp.topMargin = Ui.dp(this, 8);
+        approveAllBtn.setLayoutParams(aalp);
+        c.addView(approveAllBtn);
+        TextView approveStatus = Ui.text(this,
+                approveAllStatus.isEmpty()
+                        ? "Satu ketuk memeriksa semua akun satu per satu "
+                                + "di latar dan menyetujui kartu izin di "
+                                + "chat yang termuat, tanpa pindah akun. "
+                                + "Kartu sensitif dilewati."
+                        : approveAllStatus,
+                12, pal.muted, false);
+        approveStatus.setTag("approveAllStatus");
+        approveStatus.setPadding(0, Ui.dp(this, 6), 0, 0);
+        c.addView(approveStatus);
+        c.addView(automationQuickSection());
+        TextView warmStatus = Ui.text(this,
+                warmUpStatus.isEmpty()
+                        ? "Panaskan sesi membuka akun terakhir aktif "
+                                + "bergiliran di latar sampai batas preset."
+                        : warmUpStatus,
+                12, pal.muted, false);
+        warmStatus.setTag("warmUpStatus");
+        warmStatus.setPadding(0, Ui.dp(this, 6), 0, Ui.dp(this, 8));
+        c.addView(warmStatus);
         TextView hint = Ui.text(this,
-                "Satu lantai per akun. Ketuk lantai untuk membuka akunnya.",
+                "Satu panel per akun, akun tidak dibatasi. Ketuk panel "
+                        + "untuk membuka akunnya.",
                 12, pal.muted, false);
         hint.setPadding(0, Ui.dp(this, 2), 0, Ui.dp(this, 10));
         c.addView(hint);
+        // Cuplikan terakhir per penulis dihitung sekali (panel ringan
+        // untuk 50+ akun, bukan pindai pesan per panel).
+        java.util.Map<String, String> snippets = new java.util.HashMap<>();
+        for (int i = team.messages.size() - 1; i >= 0; i--) {
+            TeamData.Message m = team.messages.get(i);
+            if (!snippets.containsKey(m.author)) {
+                String t = m.text.replaceAll("\\s+", " ").trim();
+                snippets.put(m.author,
+                        t.length() > 90 ? t.substring(0, 90) + "…" : t);
+            }
+        }
         if (store.accounts.isEmpty()) {
             c.addView(Ui.text(this, "Belum ada akun. Tambah akun dulu di tab Akun.",
                     13, pal.muted, false));
@@ -3334,7 +3844,7 @@ public class MainActivity extends AppCompatActivity {
             TextView status = Ui.text(this, towerStatus(a), 12, statusColor(a), false);
             status.setTag("floorStatus:" + a.id);
             texts.addView(status);
-            String snippet = lastTeamSnippet(a.name);
+            String snippet = snippets.getOrDefault(a.name, "");
             if (!snippet.isEmpty()) {
                 TextView snip = Ui.text(this, "“" + snippet + "”", 12, pal.muted, false);
                 snip.setSingleLine(true);
@@ -4073,6 +4583,7 @@ public class MainActivity extends AppCompatActivity {
             screen = Screen.TEAM;
             render();
         }
+        handler.post(this::processPendingOpens);
     }
 
     /** JS that calls a bridge entry point with this tab's token as
@@ -4809,8 +5320,42 @@ public class MainActivity extends AppCompatActivity {
     private void openAccountInternal(String accountId, boolean manual) {
         Store.Account a = store.byId(accountId);
         if (a == null) return;
+        if (manual) {
+            // Membuka akun lain menghentikan warming dengan rapi.
+            stopWarmUp(false);
+            // Aja mengambil alih akun yang sedang disapu: berhenti
+            // rapi, jangan berebut halaman dengan tangannya.
+            if (approveAllSweep != null && approveAllSweep.isRunning()) {
+                stopApproveAll(false);
+            }
+            pendingOpenQueue.remove(accountId);
+        }
         if (manual && discAutomationHold.remove(accountId)) {
             pushAutomationPause(accountId, false);
+        }
+        if (manual && multiProfile && !pool.containsKey(accountId)
+                && !SessionPoolPolicy.canAdmit(
+                        new ArrayList<>(pool.keySet()),
+                        protectedIdsForAdmission(), effectiveMaxWarm(),
+                        accountId)) {
+            // Semua slot dipakai akun yang sedang bekerja/diskusi/
+            // broadcast: antre dengan pesan jelas, jangan buang
+            // kerja yang sedang jalan dan jangan crash.
+            if (!pendingOpenQueue.contains(accountId)) {
+                pendingOpenQueue.addLast(accountId);
+            }
+            int pos = 0;
+            for (String id : pendingOpenQueue) {
+                pos++;
+                if (id.equals(accountId)) break;
+            }
+            toastLong("Semua " + effectiveMaxWarm() + " slot sesi sedang "
+                    + "dipakai akun yang bekerja. " + a.name
+                    + " masuk antrean posisi " + pos
+                    + " dan dibuka otomatis saat ada slot kosong. "
+                    + "Lihat antrean di HUB (tab Tim).");
+            if (screen == Screen.TEAM) render();
+            return;
         }
         if (!multiProfile) {
             // Fallback mode: live cookies belong to exactly one
@@ -4872,6 +5417,7 @@ public class MainActivity extends AppCompatActivity {
 
     private boolean isTabProtected(String id) {
         if (id.equals(activeAccountId)) return true;
+        if (id.equals(approveAllCurrentId)) return true;
         Store.Account a = store.byId(id);
         if (a != null && "working".equals(a.botState)) return true;
         if (discussionRunning && (id.equals(discCurrentAccountId)
@@ -4887,19 +5433,511 @@ public class MainActivity extends AppCompatActivity {
     }
 
     private void evictWarmTabs() {
-        int max = effectiveMaxWarm();
-        Iterator<Map.Entry<String, WebView>> it = pool.entrySet().iterator();
-        while (pool.size() > max && it.hasNext()) {
-            Map.Entry<String, WebView> e = it.next();
-            // H5: working / discussion / broadcast / pending-fill
-            // tabs are never evicted; the pool may temporarily
-            // exceed the warm limit instead of killing live work.
-            if (isTabProtected(e.getKey())) continue;
-            destroyWebView(e.getValue());
-            resetBotStateForDroppedTab(e.getKey());
-            it.remove();
+        // H5 + HUB: eviction LRU hanya membuang tab idle. Tab aktif/
+        // bekerja/diskusi/broadcast/pending-fill tidak pernah
+        // dibuang; pool boleh sementara di atas batas daripada
+        // membunuh kerja yang sedang jalan.
+        java.util.Set<String> protectedIds = new java.util.HashSet<>();
+        for (String id : pool.keySet()) {
+            if (isTabProtected(id)) protectedIds.add(id);
+        }
+        for (String victim : SessionPoolPolicy.evictionVictims(
+                new ArrayList<>(pool.keySet()), protectedIds,
+                effectiveMaxWarm())) {
+            WebView wv = pool.remove(victim);
+            if (wv != null) destroyWebView(wv);
+            resetBotStateForDroppedTab(victim);
         }
         applyTabPowerPolicy();
+    }
+
+    /** Protected ids for admission: the currently active tab stops
+     *  being "active" once the new account opens, so an idle active
+     *  tab is a valid LRU victim; a working one stays protected. */
+    private java.util.Set<String> protectedIdsForAdmission() {
+        java.util.Set<String> ids = new java.util.HashSet<>();
+        for (String id : pool.keySet()) {
+            if (!isTabProtected(id)) continue;
+            if (id.equals(activeAccountId)) {
+                Store.Account a = store.byId(id);
+                boolean stillProtected = a != null
+                        && "working".equals(a.botState);
+                if (!stillProtected && discussionRunning
+                        && (id.equals(discCurrentAccountId)
+                        || id.equals(discAccountAId)
+                        || id.equals(discAccountBId))) {
+                    stillProtected = true;
+                }
+                if (!stillProtected && id.equals(pendingFillAccountId)) {
+                    stillProtected = true;
+                }
+                if (!stillProtected && broadcastIndex >= 0) {
+                    for (int i = broadcastIndex; i < broadcastQueue.size(); i++) {
+                        if (id.equals(broadcastQueue.get(i))) {
+                            stillProtected = true;
+                            break;
+                        }
+                    }
+                }
+                if (!stillProtected) continue;
+            }
+            ids.add(id);
+        }
+        return ids;
+    }
+
+    /** Open the head of the manual-open queue when a slot frees.
+     *  One at a time: opening it makes it the active account. */
+    private void processPendingOpens() {
+        if (locked || crashScreenShown || pendingOpenQueue.isEmpty()) return;
+        String head = pendingOpenQueue.peekFirst();
+        if (store.byId(head) == null) {
+            pendingOpenQueue.pollFirst();
+            processPendingOpens();
+            return;
+        }
+        if (!multiProfile || pool.containsKey(head)
+                || SessionPoolPolicy.canAdmit(
+                        new ArrayList<>(pool.keySet()),
+                        protectedIdsForAdmission(), effectiveMaxWarm(), head)) {
+            pendingOpenQueue.pollFirst();
+            Store.Account a = store.byId(head);
+            toast("Slot sesi kosong — membuka " + a.name + " dari antrean");
+            openAccountInternal(head, true);
+        }
+    }
+
+    /** Antrean yang terlihat di HUB: buka-akun + broadcast + diskusi. */
+    private int hubQueueCount() {
+        int n = pendingOpenQueue.size();
+        if (broadcastIndex >= 0) {
+            n += Math.max(0, broadcastQueue.size() - broadcastIndex);
+        }
+        if (discussionRunning) n += 1;
+        return n;
+    }
+
+    private int hubOnlineCount() {
+        int n = 0;
+        for (String id : pool.keySet()) {
+            Store.Account a = store.byId(id);
+            if (a != null && "authenticated".equals(a.authState)) n++;
+        }
+        return n;
+    }
+
+    private int hubWorkingCount() {
+        int n = 0;
+        for (Store.Account a : store.accounts) {
+            if ("working".equals(a.botState)) n++;
+        }
+        return n;
+    }
+
+    private String hubStatsText() {
+        return "Akun " + store.accounts.size()
+                + "  ·  Online " + hubOnlineCount() + "/" + store.accounts.size()
+                + "  ·  Bekerja " + hubWorkingCount()
+                + "  ·  Antrean " + hubQueueCount()
+                + "  ·  Izin menunggu " + approveAllKnownPending()
+                + "\nSesi aktif " + pool.size() + "/" + effectiveMaxWarm()
+                + " (" + SessionPoolPolicy.presetLabel(store.maxWarmTabs()) + ")"
+                + (multiProfile ? "" : "  ·  mode kompatibilitas: 1 sesi");
+    }
+
+    // ---- Warming up: panaskan sesi bergiliran, satu per satu ----
+
+    private void startWarmUp() {
+        if (warmUpRunning) { stopWarmUp(true); return; }
+        if (!multiProfile) {
+            toastLong("Mode kompatibilitas hanya punya 1 sesi aktif, "
+                    + "jadi warming up tidak tersedia di perangkat ini.");
+            return;
+        }
+        int free = SessionPoolPolicy.freeSlots(pool.size(), effectiveMaxWarm());
+        if (free <= 0) {
+            toast("Sesi aktif sudah penuh (" + pool.size() + "/"
+                    + effectiveMaxWarm() + "). Naikkan preset di Pengaturan "
+                    + "atau tunggu tab idle terbuang.");
+            return;
+        }
+        List<Store.Account> candidates = new ArrayList<>();
+        for (Store.Account a : store.accounts) {
+            if (pool.containsKey(a.id)) continue;
+            if ("logged_out".equals(a.authState)
+                    || "needs_auth".equals(a.botState)) continue;
+            candidates.add(a);
+        }
+        // Terakhir aktif dulu (paling mungkin dipakai lagi).
+        candidates.sort((x, y) -> Long.compare(y.lastActiveAt, x.lastActiveAt));
+        warmUpQueue.clear();
+        for (Store.Account a : candidates) {
+            if (warmUpQueue.size() >= free) break;
+            warmUpQueue.add(a.id);
+        }
+        if (warmUpQueue.isEmpty()) {
+            toast("Tidak ada akun tidur yang perlu dipanaskan.");
+            return;
+        }
+        warmUpRunning = true;
+        warmUpSession++;
+        warmUpStatus = "Warming up: " + warmUpQueue.size()
+                + " sesi, satu per satu…";
+        if (screen == Screen.TEAM) render();
+        warmUpStep(warmUpSession);
+    }
+
+    private void warmUpStep(int session) {
+        if (!warmUpRunning || session != warmUpSession) return;
+        if (locked || crashScreenShown) { stopWarmUp(false); return; }
+        if (warmUpQueue.isEmpty()
+                || SessionPoolPolicy.freeSlots(pool.size(), effectiveMaxWarm()) <= 0) {
+            warmUpRunning = false;
+            warmUpQueue.clear();
+            warmUpStatus = "Warming up selesai: sesi aktif " + pool.size()
+                    + "/" + effectiveMaxWarm() + ".";
+            if (screen == Screen.TEAM) render();
+            return;
+        }
+        String id = warmUpQueue.remove(0);
+        Store.Account a = store.byId(id);
+        if (a == null || pool.containsKey(id)) {
+            handler.postDelayed(() -> warmUpStep(session), 300);
+            return;
+        }
+        warmUpStatus = "Warming up: memanaskan " + a.name + "… ("
+                + (warmUpQueue.size()) + " lagi)";
+        updateWarmUpUi();
+        getOrCreateWebView(a);
+        parkWarmTabs();
+        applyTabPowerPolicy();
+        updateWarmUpUi();
+        // Satu per satu dengan jeda muat, bukan serentak: HP kelas
+        // bawah tidak dihantam banyak WebView sekaligus.
+        handler.postDelayed(() -> warmUpStep(session), 2500);
+    }
+
+    private void stopWarmUp(boolean notify) {
+        if (!warmUpRunning) return;
+        warmUpRunning = false;
+        warmUpSession++;
+        warmUpQueue.clear();
+        warmUpStatus = "Warming up berhenti. Sesi aktif " + pool.size()
+                + "/" + effectiveMaxWarm() + ".";
+        if (notify) toast("Warming up dibatalkan");
+        updateWarmUpUi();
+    }
+
+    private void updateWarmUpUi() {
+        if (screen == Screen.TEAM && content != null) {
+            View v = content.findViewWithTag("warmUpStatus");
+            if (v instanceof TextView) ((TextView) v).setText(warmUpStatus);
+            View stats = content.findViewWithTag("hubStats");
+            if (stats instanceof TextView) {
+                ((TextView) stats).setText(hubStatsText());
+            }
+        }
+    }
+
+    // ---- Satu tombol "Setujui semua izin" (v4.2.0) ----
+    // Sapuan berurutan satu per satu memakai tab parkir yang ada.
+    // Hanya chat yang termuat di tab akun yang bisa diproses;
+    // akun tidur dibuka sesinya di latar bergiliran dalam batas
+    // preset (eviction hanya tab idle). Guard sensitif tetap
+    // berlaku: kartu sensitif dilewati + dicatat, bukan disetujui.
+
+    private ApproveAllPolicy.Sweep approveAllSweep;
+    private int approveAllSession;
+    private String approveAllCurrentId;
+    private String approveAllStatus = "";
+    private long approveAllDeadline;
+    private int approveAllProbes;
+    private int approveAllClicks;
+    private boolean approveAllSawPending;
+
+    private List<ApproveAllPolicy.Candidate> approveAllCandidates() {
+        List<ApproveAllPolicy.Candidate> out = new ArrayList<>();
+        for (Store.Account a : store.accounts) {
+            if ("logged_out".equals(a.authState)
+                    || "needs_auth".equals(a.botState)) continue;
+            out.add(new ApproveAllPolicy.Candidate(a.id,
+                    pendingApprovalByAccount.getOrDefault(a.id, false),
+                    pool.containsKey(a.id), a.lastActiveAt));
+        }
+        return out;
+    }
+
+    private int approveAllKnownPending() {
+        int n = 0;
+        for (Store.Account a : store.accounts) {
+            if (pendingApprovalByAccount.getOrDefault(a.id, false)) n++;
+        }
+        return n;
+    }
+
+    /** Entry from HUB: confirm once, with honest counts. */
+    private void confirmApproveAll() {
+        if (approveAllSweep != null && approveAllSweep.isRunning()) {
+            toast("Setujui semua izin sedang berjalan ("
+                    + approveAllSweep.position() + "/"
+                    + approveAllSweep.total() + ").");
+            return;
+        }
+        List<String> ids = ApproveAllPolicy.order(approveAllCandidates());
+        if (ids.isEmpty()) {
+            toastLong("Tidak ada akun yang bisa diperiksa. "
+                    + "Tambah dan login akun dulu.");
+            return;
+        }
+        int known = approveAllKnownPending();
+        dialog("Setujui semua izin?")
+                .setMessage("Memeriksa " + ids.size() + " akun satu per satu"
+                        + (known > 0
+                                ? " (" + known + " diketahui menunggu izin)"
+                                : "")
+                        + " dan menyetujui kartu izin di chat yang "
+                        + "termuat di tab tiap akun, tanpa kamu pindah "
+                        + "akun. Mode Izinkan sekali/Selalu mengikuti "
+                        + "pengaturan tiap akun. Kartu sensitif "
+                        + "(pembayaran, hapus permanen, kata sandi, kode "
+                        + "verifikasi, lokasi) dilewati untuk tinjau "
+                        + "manual. Chat lain yang belum termuat di tab "
+                        + "akun tidak bisa diproses.")
+                .setPositiveButton("Setujui semua", (d, w) -> startApproveAll())
+                .setNegativeButton("Batal", null)
+                .show();
+    }
+
+    /** Entry from the floating panel: the panel already took a
+     *  two-tap confirmation, so no dialog and no screen change. */
+    private void startApproveAll() {
+        if (approveAllSweep != null && approveAllSweep.isRunning()) {
+            toast("Setujui semua izin sedang berjalan ("
+                    + approveAllSweep.position() + "/"
+                    + approveAllSweep.total() + ").");
+            return;
+        }
+        if (discussionRunning) {
+            toastLong("Diskusi 2 akun sedang berjalan; otomasi izin "
+                    + "dijeda selama diskusi. Stop diskusi dulu.");
+            return;
+        }
+        if (locked || crashScreenShown) return;
+        stopWarmUp(false);
+        List<String> ids = ApproveAllPolicy.order(approveAllCandidates());
+        approveAllSweep = new ApproveAllPolicy.Sweep(ids);
+        if (!approveAllSweep.start()) {
+            toastLong("Tidak ada akun yang bisa diperiksa.");
+            approveAllSweep = null;
+            return;
+        }
+        approveAllSession++;
+        setApproveAllStatus("Setujui semua izin: mulai, "
+                + ids.size() + " akun diperiksa satu per satu…", true);
+        toast("Setujui semua izin berjalan di latar ("
+                + ids.size() + " akun).");
+        if (screen == Screen.TEAM) render();
+        approveAllStep(approveAllSession);
+    }
+
+    private void stopApproveAll(boolean notify) {
+        if (approveAllSweep == null || !approveAllSweep.isRunning()) return;
+        approveAllSweep.requestStop();
+        if (notify) toast("Setujui semua izin dihentikan setelah akun ini.");
+        setApproveAllStatus("Setujui semua izin: berhenti…", true);
+    }
+
+    private void setApproveAllStatus(String text, boolean running) {
+        approveAllStatus = text;
+        store.setApproveAllStatus(text, running);
+        store.setRuntimePoolSize(pool.size());
+        if (screen == Screen.TEAM && content != null) {
+            View v = content.findViewWithTag("approveAllStatus");
+            if (v instanceof TextView) ((TextView) v).setText(text);
+            View stats = content.findViewWithTag("hubStats");
+            if (stats instanceof TextView) {
+                ((TextView) stats).setText(hubStatsText());
+            }
+        }
+    }
+
+    private void approveAllStep(int session) {
+        if (session != approveAllSession || approveAllSweep == null
+                || !approveAllSweep.isRunning()) return;
+        if (locked || crashScreenShown || isFinishing() || isDestroyed()) {
+            approveAllSweep.requestStop();
+        }
+        String id = approveAllSweep.current();
+        Store.Account a = id == null ? null : store.byId(id);
+        if (a == null) {
+            approveAllFinishAccount(session, id, "akun terhapus",
+                    ApproveAllPolicy.Outcome.NOT_LOADED);
+            return;
+        }
+        approveAllCurrentId = id;
+        approveAllProbes = 0;
+        approveAllClicks = 0;
+        approveAllSawPending = false;
+        boolean warm = pool.containsKey(id);
+        // Akun hangat cepat; akun tidur butuh waktu muat halaman.
+        approveAllDeadline = System.currentTimeMillis()
+                + (warm ? 15_000 : 30_000);
+        setApproveAllStatus("Setujui semua izin: "
+                + approveAllSweep.position() + "/" + approveAllSweep.total()
+                + " — memeriksa " + a.name
+                + (warm ? " (tab hangat)…" : " (membuka sesi di latar)…"),
+                true);
+        if (!warm) {
+            if (!multiProfile
+                    && !id.equals(store.liveCookieOwnerId())) {
+                // Mode kompatibilitas 1 sesi: membuka akun lain
+                // akan menukar cookie hidup; jangan diam-diam
+                // mengacaukan sesi yang sedang dipakai Aja.
+                approveAllFinishAccount(session, id, a.name,
+                        ApproveAllPolicy.Outcome.NOT_LOADED);
+                return;
+            }
+            if (multiProfile && !SessionPoolPolicy.canAdmit(
+                    new ArrayList<>(pool.keySet()),
+                    protectedIdsForAdmission(), effectiveMaxWarm(), id)) {
+                approveAllFinishAccount(session, id, a.name,
+                        ApproveAllPolicy.Outcome.NOT_LOADED);
+                return;
+            }
+            WebView created = getOrCreateWebView(a);
+            if (!pool.containsKey(id) || created == blankFallbackWebView) {
+                approveAllFinishAccount(session, id, a.name,
+                        ApproveAllPolicy.Outcome.NOT_LOADED);
+                return;
+            }
+            parkWarmTabs();
+            evictWarmTabs();
+        }
+        applyTabPowerPolicy();
+        handler.postDelayed(() -> approveAllPoll(session), 900);
+    }
+
+    private void approveAllPoll(int session) {
+        if (session != approveAllSession || approveAllSweep == null
+                || !approveAllSweep.isRunning()) return;
+        String id = approveAllCurrentId;
+        Store.Account a = id == null ? null : store.byId(id);
+        WebView wv = id == null ? null : pool.get(id);
+        if (a == null || wv == null) {
+            approveAllFinishAccount(session, id,
+                    a != null ? a.name : "akun",
+                    ApproveAllPolicy.Outcome.NOT_LOADED);
+            return;
+        }
+        if (System.currentTimeMillis() > approveAllDeadline) {
+            approveAllFinishAccount(session, id, a.name,
+                    approveAllClicks > 0
+                            ? ApproveAllPolicy.Outcome.APPROVED
+                            : ApproveAllPolicy.Outcome.TIMEOUT);
+            return;
+        }
+        evalJs(wv, bridgeCallJs(wv, "__musengProbe"), result -> {
+            if (session != approveAllSession || approveAllSweep == null
+                    || !approveAllSweep.isRunning()
+                    || !id.equals(approveAllCurrentId)) return;
+            JSONObject probe = parseProbe(result);
+            if (probe == null) {
+                // Halaman/bridge belum siap: tunggu sampai deadline.
+                handler.postDelayed(() -> approveAllPoll(session), 900);
+                return;
+            }
+            approveAllProbes++;
+            if (probe.optBoolean("needsAuth")) {
+                approveAllFinishAccount(session, id, a.name,
+                        ApproveAllPolicy.Outcome.NEEDS_LOGIN);
+                return;
+            }
+            if (!probe.optBoolean("pendingApproval")) {
+                // Dua probe bersih berturut-turut: kartu yang baru
+                // disetujui butuh waktu hilang dari DOM, dan akun
+                // tidur butuh waktu kartunya muncul setelah muat.
+                if (approveAllProbes < 2
+                        || (approveAllSawPending && approveAllClicks == 0)) {
+                    handler.postDelayed(() -> approveAllPoll(session), 900);
+                    return;
+                }
+                approveAllFinishAccount(session, id, a.name,
+                        approveAllClicks > 0
+                                ? ApproveAllPolicy.Outcome.APPROVED
+                                : ApproveAllPolicy.Outcome.NONE);
+                return;
+            }
+            approveAllSawPending = true;
+            WebView live = pool.get(id);
+            if (live == null) {
+                approveAllFinishAccount(session, id, a.name,
+                        ApproveAllPolicy.Outcome.NOT_LOADED);
+                return;
+            }
+            evalJs(live, bridgeCallJs(live, "__musengApproveOnce"), r -> {
+                if (session != approveAllSession || approveAllSweep == null
+                        || !approveAllSweep.isRunning()
+                        || !id.equals(approveAllCurrentId)) return;
+                String outcome = decodeJsString(r);
+                if ("sensitive".equals(outcome)) {
+                    approveAllFinishAccount(session, id, a.name,
+                            ApproveAllPolicy.Outcome.SENSITIVE);
+                    return;
+                }
+                if ("approved".equals(outcome) || "review".equals(outcome)) {
+                    approveAllClicks++;
+                    // Kartu berikutnya (bila ada) ditangani poll
+                    // berikutnya; beri waktu sheet/DOM berubah.
+                    approveAllDeadline = Math.max(approveAllDeadline,
+                            System.currentTimeMillis() + 8_000);
+                }
+                handler.postDelayed(() -> approveAllPoll(session), 1100);
+            });
+        });
+    }
+
+    private void approveAllFinishAccount(int session, String id,
+                                         String name,
+                                         ApproveAllPolicy.Outcome outcome) {
+        if (session != approveAllSession || approveAllSweep == null) return;
+        approveAllCurrentId = null;
+        String next = approveAllSweep.recordAndNext(name, outcome);
+        applyTabPowerPolicy();
+        if (next == null) {
+            finishApproveAll();
+            return;
+        }
+        handler.postDelayed(() -> approveAllStep(session), 350);
+    }
+
+    private void finishApproveAll() {
+        String summary = approveAllSweep != null
+                ? approveAllSweep.summary() : "";
+        List<String> log = approveAllSweep != null
+                ? approveAllSweep.log() : new ArrayList<>();
+        approveAllCurrentId = null;
+        setApproveAllStatus("Setujui semua izin selesai: " + summary
+                + " Hanya chat yang termuat di tab akun yang "
+                + "diproses.", false);
+        toastLong("Setujui semua izin selesai: " + summary);
+        // Log hasil per akun di Ruang Tim (kartu approval) supaya
+        // bisa ditinjau lagi, bukan cuma toast yang hilang.
+        try {
+            TeamData.Approval entry = new TeamData.Approval();
+            entry.id = UUID.randomUUID().toString();
+            entry.title = "Setujui semua izin: " + summary;
+            entry.detail = String.join("\n", log)
+                    + "\nHanya chat yang termuat di tab akun yang "
+                    + "diproses; chat lain yang belum termuat tidak "
+                    + "bisa disetujui dari latar.";
+            entry.status = "disetujui";
+            entry.ts = System.currentTimeMillis();
+            team.approvals.add(0, entry);
+            trimApprovals();
+            team.save();
+        } catch (Throwable ignored) { }
+        if (screen == Screen.TEAM) render();
+        handler.post(this::processPendingOpens);
     }
 
     private View renderBrowser() {
@@ -5050,9 +6088,6 @@ public class MainActivity extends AppCompatActivity {
         col.addView(findBar);
 
         WebView wv = getOrCreateWebView(a);
-        if (wv.getParent() instanceof ViewGroup) {
-            ((ViewGroup) wv.getParent()).removeView(wv);
-        }
         wv.setFindListener((activeMatchOrdinal, numberOfMatches, isDoneCounting) -> {
             if (findCount != null && isDoneCounting) {
                 findCount.setText(numberOfMatches == 0
@@ -5061,7 +6096,7 @@ public class MainActivity extends AppCompatActivity {
             }
         });
         try { wv.onResume(); } catch (Throwable ignored) { }
-        col.addView(wv, new LinearLayout.LayoutParams(
+        attach(col, wv, new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f));
         return col;
     }
@@ -5550,6 +6585,45 @@ public class MainActivity extends AppCompatActivity {
         }
     }
 
+
+    /**
+     * Multi-select file picker (v4.1.2). The stock
+     * FileChooserParams.createIntent() only allows multiple files
+     * when the page input itself is multiple; Muse's composer
+     * picker came up single-select, so choosing 2+ files silently
+     * delivered nothing. Always offer EXTRA_ALLOW_MULTIPLE via
+     * ACTION_OPEN_DOCUMENT, honouring the page accept types.
+     * Capture (camera) requests keep the stock intent.
+     */
+    private Intent buildFileChooserIntent(
+            WebChromeClient.FileChooserParams params) {
+        if (params.isCaptureEnabled()) return params.createIntent();
+        Intent intent = new Intent(Intent.ACTION_OPEN_DOCUMENT);
+        intent.addCategory(Intent.CATEGORY_OPENABLE);
+        String[] accept = params.getAcceptTypes();
+        List<String> mimes = new ArrayList<>();
+        if (accept != null) {
+            for (String a : accept) {
+                if (a == null) continue;
+                String t = a.trim().toLowerCase(java.util.Locale.US);
+                if (t.contains("/")) mimes.add(t);
+            }
+        }
+        if (mimes.size() == 1) {
+            intent.setType(mimes.get(0));
+        } else {
+            intent.setType("*/*");
+            if (!mimes.isEmpty()) {
+                intent.putExtra(Intent.EXTRA_MIME_TYPES,
+                        mimes.toArray(new String[0]));
+            }
+        }
+        intent.putExtra(Intent.EXTRA_ALLOW_MULTIPLE, true);
+        intent.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION
+                | Intent.FLAG_GRANT_PERSISTABLE_URI_PERMISSION);
+        return intent;
+    }
+
     private final class AccountChromeClient extends WebChromeClient {
         private final String accountId;
 
@@ -5608,21 +6682,31 @@ public class MainActivity extends AppCompatActivity {
             }
             fileChooserCallback = filePathCallback;
             try {
-                Intent intent = fileChooserParams.createIntent();
+                Intent intent = buildFileChooserIntent(fileChooserParams);
                 startActivityForResult(intent, REQ_FILE_CHOOSER);
                 return true;
             } catch (Exception e) {
+                // Callback exactly once with null so the page input
+                // is not left stuck (returning false after taking
+                // the callback would double-answer it).
+                ValueCallback<Uri[]> cb = fileChooserCallback;
                 fileChooserCallback = null;
+                if (cb != null) cb.onReceiveValue(null);
                 toast("Tidak bisa membuka pemilih file");
-                return false;
+                return true;
             }
         }
 
         @Override
         public void onPermissionRequest(PermissionRequest request) {
-            // H3: mic/camera only for muse.ai origins automatically;
-            // any other origin needs an explicit dialog naming it.
-            // Only audio/video resources are ever granted.
+            // Izin browser otomatis per akun (v4.2.0), keputusan
+            // murni di WebPermissionPolicy: mode ask/muse/deny.
+            // Mic/kamera hanya auto-izinkan untuk https muse.ai
+            // pada mode muse; situs lain selalu ditanya dengan
+            // nama origin (audit H3 tidak regresi). Hanya
+            // resource audio/video yang pernah diberikan.
+            Store.Account acct = store.byId(accountId);
+            String mode = acct != null ? acct.webPermissionMode : "ask";
             List<String> resources = new ArrayList<>();
             List<String> androidPerms = new ArrayList<>();
             for (String resource : request.getResources()) {
@@ -5634,48 +6718,88 @@ public class MainActivity extends AppCompatActivity {
                     androidPerms.add(Manifest.permission.CAMERA);
                 }
             }
-            if (resources.isEmpty()) {
-                request.deny();
-                return;
-            }
             String origin = request.getOrigin() == null ? ""
                     : String.valueOf(request.getOrigin());
-            Uri originUri = Uri.parse(origin);
-            if (!"https".equalsIgnoreCase(originUri.getScheme())) {
+            if (resources.isEmpty()) {
                 request.deny();
-                toast("Mic/kamera hanya untuk situs https");
+                logWebPermission(acct, origin, "resource lain", "ditolak");
                 return;
             }
-            String host = originUri.getHost();
-            boolean museOrigin = host != null
-                    && (host.equals("muse.ai") || host.endsWith(".muse.ai"));
+            WebPermissionPolicy.Kind kind = androidPerms.contains(
+                    Manifest.permission.CAMERA)
+                    && androidPerms.size() == 1
+                    ? WebPermissionPolicy.Kind.CAMERA
+                    : WebPermissionPolicy.Kind.MIC;
+            WebPermissionPolicy.Decision decision =
+                    WebPermissionPolicy.decide(mode, origin, kind);
+            String what = resources.size() > 1 ? "mikrofon dan kamera"
+                    : kind == WebPermissionPolicy.Kind.CAMERA
+                            ? "kamera" : "mikrofon";
             String[] grantResources = resources.toArray(new String[0]);
-            if (!museOrigin) {
-                dialog("Izinkan mic/kamera?")
-                        .setMessage("Situs " + (host == null ? origin : host)
-                                + " meminta akses "
-                                + (resources.size() > 1 ? "mikrofon dan kamera"
-                                        : androidPerms.contains(
-                                                Manifest.permission.CAMERA)
-                                                ? "kamera" : "mikrofon")
-                                + ". Situs ini bukan Muse.")
-                        .setPositiveButton("Izinkan",
-                                (d, w) -> grantWebPermission(request,
-                                        grantResources, androidPerms))
-                        .setNegativeButton("Tolak", (d, w) -> request.deny())
-                        .setOnCancelListener(d -> request.deny())
-                        .show();
+            if (decision == WebPermissionPolicy.Decision.DENY) {
+                request.deny();
+                logWebPermission(acct, origin, what,
+                        "ditolak otomatis (mode "
+                                + WebPermissionPolicy.modeLabel(mode) + ")");
+                toast("Izin " + what + " ditolak otomatis");
                 return;
             }
-            grantWebPermission(request, grantResources, androidPerms);
+            if (decision == WebPermissionPolicy.Decision.GRANT) {
+                logWebPermission(acct, origin, what,
+                        "diizinkan otomatis (muse.ai)");
+                grantWebPermission(request, grantResources, androidPerms);
+                return;
+            }
+            Uri originUri = Uri.parse(origin);
+            String host = originUri.getHost();
+            dialog("Izinkan " + what + "?")
+                    .setMessage("Situs " + (host == null ? origin : host)
+                            + " meminta akses " + what + "."
+                            + (WebPermissionPolicy.isMuseOrigin(origin)
+                                    ? ""
+                                    : " Situs ini bukan Muse."))
+                    .setPositiveButton("Izinkan", (d, w) -> {
+                        logWebPermission(acct, origin, what,
+                                "diizinkan manual");
+                        grantWebPermission(request, grantResources,
+                                androidPerms);
+                    })
+                    .setNegativeButton("Tolak", (d, w) -> {
+                        logWebPermission(acct, origin, what,
+                                "ditolak manual");
+                        request.deny();
+                    })
+                    .setOnCancelListener(d -> request.deny())
+                    .show();
         }
 
         @Override
         public void onGeolocationPermissionsShowPrompt(
                 String origin, GeolocationPermissions.Callback callback) {
             callback.invoke(origin, false, false);
+            logWebPermission(store.byId(accountId), origin, "lokasi",
+                    "ditolak otomatis (lokasi tidak pernah otomatis)");
             toast("Permintaan lokasi ditolak");
         }
+    }
+
+    /** Log singkat keputusan izin browser di Ruang Tim. */
+    private void logWebPermission(Store.Account acct, String origin,
+                                  String what, String decision) {
+        try {
+            TeamData.Approval entry = new TeamData.Approval();
+            entry.id = UUID.randomUUID().toString();
+            entry.title = "Izin browser: " + what + " " + decision;
+            entry.detail = "Akun " + (acct != null ? acct.name : "?")
+                    + " · origin " + origin + " · " + decision + ".";
+            entry.accountId = acct != null ? acct.id : "";
+            entry.status = decision.startsWith("diizinkan")
+                    ? "disetujui" : "ditolak";
+            entry.ts = System.currentTimeMillis();
+            team.approvals.add(0, entry);
+            trimApprovals();
+            team.save();
+        } catch (Throwable ignored) { }
     }
 
     private void grantWebPermission(PermissionRequest request,
@@ -5797,16 +6921,14 @@ public class MainActivity extends AppCompatActivity {
             }
         }
         overlayWebView = wv;
-        if (wv.getParent() instanceof ViewGroup) {
-            ((ViewGroup) wv.getParent()).removeView(wv);
-        }
-        col.addView(wv, new LinearLayout.LayoutParams(
+        attach(col, wv, new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f));
-        overlay.addView(col, new FrameLayout.LayoutParams(
+        attach(overlay, col, new FrameLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
         overlayRoot = overlay;
-        content.addView(overlay, new FrameLayout.LayoutParams(
+        attach(content, overlay, new FrameLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
+        verifyViewTree();
         if (url != null) wv.loadUrl(url);
     }
 
@@ -6198,6 +7320,21 @@ public class MainActivity extends AppCompatActivity {
                 if ("working".equals(prevBot) && "idle".equals(a.botState)) {
                     maybeNotify(a, "Muse selesai",
                             "Akun " + a.name + " selesai bekerja.");
+                    // Slot sesi bebas: akun yang antre boleh masuk.
+                    handler.post(this::processPendingOpens);
+                }
+                boolean pendingNow = data.optBoolean("pendingApproval");
+                boolean pendingPrev = pendingApprovalByAccount
+                        .getOrDefault(accountId, false);
+                pendingApprovalByAccount.put(accountId, pendingNow);
+                store.setRuntimePendingApproval(accountId, pendingNow);
+                store.setRuntimePoolSize(pool.size());
+                if (pendingNow && !pendingPrev
+                        && !(accountId.equals(activeAccountId)
+                                && screen == Screen.BROWSER)
+                        && !a.autoApprove) {
+                    maybeNotify(a, "Izin menunggu",
+                            "Akun " + a.name + " menunggu persetujuan izin.");
                 }
                 if (!"needs_auth".equals(prevBot) && "needs_auth".equals(a.botState)
                         && !"unknown".equals(prevAuth)) {
@@ -6367,6 +7504,10 @@ public class MainActivity extends AppCompatActivity {
             if (v instanceof TextView) {
                 ((TextView) v).setText(towerStatus(a));
                 ((TextView) v).setTextColor(statusColor(a));
+            }
+            View stats = content.findViewWithTag("hubStats");
+            if (stats instanceof TextView) {
+                ((TextView) stats).setText(hubStatsText());
             }
         }
     }
@@ -6552,12 +7693,31 @@ public class MainActivity extends AppCompatActivity {
         if (requestCode == REQ_FILE_CHOOSER) {
             Uri[] result = null;
             if (resultCode == RESULT_OK && data != null) {
-                result = WebChromeClient.FileChooserParams.parseResult(resultCode, data);
+                List<String> clip = new ArrayList<>();
+                ClipData cd = data.getClipData();
+                if (cd != null) {
+                    for (int i = 0; i < cd.getItemCount(); i++) {
+                        Uri u = cd.getItemAt(i).getUri();
+                        if (u != null) clip.add(u.toString());
+                    }
+                }
+                List<String> merged = FileChooserParser.merge(clip,
+                        data.getData() != null ? data.getData().toString() : null);
+                if (!merged.isEmpty()) {
+                    result = new Uri[merged.size()];
+                    for (int i = 0; i < merged.size(); i++) {
+                        result[i] = Uri.parse(merged.get(i));
+                        try {
+                            getContentResolver().takePersistableUriPermission(
+                                    result[i],
+                                    Intent.FLAG_GRANT_READ_URI_PERMISSION);
+                        } catch (Throwable ignored) { }
+                    }
+                }
             }
-            if (fileChooserCallback != null) {
-                fileChooserCallback.onReceiveValue(result);
-                fileChooserCallback = null;
-            }
+            ValueCallback<Uri[]> cb = fileChooserCallback;
+            fileChooserCallback = null;
+            if (cb != null) cb.onReceiveValue(result);
             return;
         }
         if (requestCode == REQ_WALLPAPER && resultCode == RESULT_OK && data != null

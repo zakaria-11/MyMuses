@@ -37,6 +37,8 @@ public final class Store {
         public boolean autoContinue;
         public boolean autoRetry;
         public boolean guardSensitive = true;
+        // Izin browser/situs otomatis: ask | muse | deny (v4.2.0).
+        public String webPermissionMode = "ask";
         public boolean keepAwake;
         // Manual proxy for this account (applied while it is the active tab).
         public boolean proxyEnabled;
@@ -66,6 +68,7 @@ public final class Store {
             o.put("autoContinue", autoContinue);
             o.put("autoRetry", autoRetry);
             o.put("guardSensitive", guardSensitive);
+            o.put("webPermissionMode", webPermissionMode);
             o.put("keepAwake", keepAwake);
             o.put("proxyEnabled", proxyEnabled);
             o.put("proxyScheme", proxyScheme);
@@ -98,6 +101,8 @@ public final class Store {
             a.autoContinue = o.optBoolean("autoContinue", false);
             a.autoRetry = o.optBoolean("autoRetry", false);
             a.guardSensitive = o.optBoolean("guardSensitive", true);
+            a.webPermissionMode = WebPermissionPolicy.normalizeMode(
+                    o.optString("webPermissionMode", "ask"));
             a.keepAwake = o.optBoolean("keepAwake", false);
             a.proxyEnabled = o.optBoolean("proxyEnabled", false);
             a.proxyScheme = "socks5".equals(o.optString("proxyScheme", "http"))
@@ -362,9 +367,14 @@ public final class Store {
     public String externalLinkMode() { return safeString("externalLinkMode", "browser"); }
     public void setExternalLinkMode(String v) { prefs.edit().putString("externalLinkMode", v).apply(); }
 
-    public int maxWarmTabs() { return clamp(safeInt("maxWarmTabs", 3), 1, 5); }
+    /** Sesi WebView aktif maksimum (HUB v4.1.0): preset 2/3/5/8,
+     *  nilai lama 1..5 dari stepper tetap valid (migrasi aman). */
+    public int maxWarmTabs() {
+        return SessionPoolPolicy.clamp(
+                safeInt("maxWarmTabs", SessionPoolPolicy.DEFAULT));
+    }
     public void setMaxWarmTabs(int v) {
-        prefs.edit().putInt("maxWarmTabs", clamp(v, 1, 5)).apply();
+        prefs.edit().putInt("maxWarmTabs", SessionPoolPolicy.clamp(v)).apply();
     }
 
     public boolean notifyDone() { return safeBoolean("notifyDone", true); }
@@ -447,12 +457,55 @@ public final class Store {
         return safeString("runtime_" + accountId, "idle");
     }
 
+    /** Izin menunggu per akun (bridge state), dibaca panel
+     *  melayang supaya ringkasannya data nyata, bukan tebakan. */
+    public void setRuntimePendingApproval(String accountId, boolean v) {
+        prefs.edit().putBoolean("pending_" + accountId, v).apply();
+    }
+    public boolean runtimePendingApproval(String accountId) {
+        return safeBoolean("pending_" + accountId, false);
+    }
+    public int runtimePendingCount() {
+        int n = 0;
+        for (Account a : accounts) {
+            if (runtimePendingApproval(a.id)) n++;
+        }
+        return n;
+    }
+
+    /** Sesi aktif terakhir yang diketahui MainActivity, untuk
+     *  ringkasan panel melayang (n/maks). */
+    public void setRuntimePoolSize(int n) {
+        prefs.edit().putInt("runtime_pool_size", Math.max(0, n)).apply();
+    }
+    public int runtimePoolSize() {
+        return Math.max(0, safeInt("runtime_pool_size", 0));
+    }
+
+    /** Status sapuan "Setujui semua izin" (v4.2.0) dibaca panel
+     *  melayang: teks progres + apakah sedang berjalan (tombol
+     *  Stop hanya tampil saat benar-benar jalan). */
+    public void setApproveAllStatus(String text, boolean running) {
+        prefs.edit()
+                .putString("approve_all_status",
+                        text == null ? "" : cap(text, 300))
+                .putBoolean("approve_all_running", running)
+                .apply();
+    }
+    public String approveAllStatus() {
+        return safeString("approve_all_status", "");
+    }
+    public boolean approveAllRunning() {
+        return safeBoolean("approve_all_running", false);
+    }
+
     /** Remove every per-account pref key (runtime status, open
      *  stats) when the account is deleted (M15). */
     public void clearAccountKeys(String accountId) {
         if (accountId == null) return;
         SharedPreferences.Editor ed = prefs.edit()
                 .remove("runtime_" + accountId)
+                .remove("pending_" + accountId)
                 .remove("opens_total_" + accountId);
         for (String key : prefs.getAll().keySet()) {
             if (key.startsWith("opens_" + accountId + "_")) ed.remove(key);
