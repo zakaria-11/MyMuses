@@ -42,6 +42,7 @@ if [ "$APK_ONLY" -eq 0 ]; then
     app/src/main/java/id/jek/museng/BridgeGatePolicy.java \
     app/src/main/java/id/jek/museng/FileChooserParser.java \
     app/src/main/java/id/jek/museng/HubPolicy.java \
+    app/src/main/java/id/jek/museng/ImePolicy.java \
     app/src/main/java/id/jek/museng/InternalIntentAuth.java \
     app/src/main/java/id/jek/museng/LinkPolicy.java \
     app/src/main/java/id/jek/museng/PanelLayoutPolicy.java \
@@ -52,7 +53,7 @@ if [ "$APK_ONLY" -eq 0 ]; then
     tests/*Test.java
   for t in ApprovalPolicyTest ApproveAllPolicyTest BackPolicyTest \
       BridgeGatePolicyTest \
-      HubPolicyTest InternalIntentAuthTest LinkPolicyTest \
+      HubPolicyTest ImePolicyTest InternalIntentAuthTest LinkPolicyTest \
       PanelLayoutPolicyTest \
       PreSendGateTest SessionPoolPolicyTest ViewTreeGuardTest \
       WebPermissionPolicyTest; do

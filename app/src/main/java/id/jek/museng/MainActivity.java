@@ -58,7 +58,6 @@ import androidx.appcompat.widget.PopupMenu;
 import android.content.res.ColorStateList;
 import androidx.core.view.ViewCompat;
 import androidx.core.view.WindowCompat;
-import androidx.core.view.WindowInsetsCompat;
 import androidx.core.view.WindowInsetsControllerCompat;
 import androidx.recyclerview.widget.LinearLayoutManager;
 import androidx.recyclerview.widget.RecyclerView;
@@ -174,6 +173,7 @@ public class MainActivity extends AppCompatActivity {
     private NavigationBarView bottomNav;
     private boolean navSyncing;
     private int imeBottomPx;
+    private ImeInsetsWatcher imeWatcher;
     private long lastInsetsSignature = Long.MIN_VALUE;
     // Chrome Web yang disembunyikan saat keyboard terbuka
     // (rel panel + pill URL) agar WebView tidak nol (v4.3.3).
@@ -387,7 +387,8 @@ public class MainActivity extends AppCompatActivity {
         attach(root, bottomNav, Ui.matchWrap());
         attach(rootFrame, root, new FrameLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
-        WindowCompat.setDecorFitsSystemWindows(getWindow(), false);
+        try { WindowCompat.setDecorFitsSystemWindows(getWindow(), false); }
+        catch (Throwable ignored) { }
         setContentView(rootFrame);
         applySystemBarInsets(rootLinear);
         applyBarColors();
@@ -1288,22 +1289,15 @@ public class MainActivity extends AppCompatActivity {
         final int baseTop = root.getPaddingTop();
         final int baseRight = root.getPaddingRight();
         final int baseBottom = root.getPaddingBottom();
-        ViewCompat.setOnApplyWindowInsetsListener(root, (v, insets) -> {
-            androidx.core.graphics.Insets bars = insets.getInsets(
-                    WindowInsetsCompat.Type.systemBars()
-                            | WindowInsetsCompat.Type.displayCutout());
-            // Target akhir IME, bukan nilai animasi per frame:
-            // menerapkan tiap frame membuat WebView ter-resize
-            // beruntun, blank, dan bottom nav melompat berkedip
-            // tiap keyboard buka/tutup (video HP v4.3.1).
-            int effIme = PanelLayoutPolicy.effectiveIme(
-                    insets.isVisible(WindowInsetsCompat.Type.ime()),
-                    insets.getInsetsIgnoringVisibility(
-                            WindowInsetsCompat.Type.ime()).bottom);
+        // Target keyboard dari ImeInsetsWatcher (upperBound
+        // animasi + cache orientasi + settle 160ms); API query
+        // insets maksimum IME dibuang total, crash di OEM
+        // (HP v4.3.3). Nilai per frame tidak diterapkan.
+        imeWatcher = ImeInsetsWatcher.attach(root, (bars, effIme) -> {
             if (!PanelLayoutPolicy.insetsChanged(lastInsetsSignature,
                     bars.top, bars.left, bars.right, bars.bottom,
                     effIme)) {
-                return insets;
+                return;
             }
             imeBottomPx = effIme;
             lastInsetsSignature = PanelLayoutPolicy.insetsSignature(
@@ -1318,34 +1312,31 @@ public class MainActivity extends AppCompatActivity {
                 browserUrlRow.setVisibility(
                         chrome ? View.VISIBLE : View.GONE);
             }
-            androidx.core.graphics.Insets ime =
-                    androidx.core.graphics.Insets.of(0, 0, 0, effIme);
-            // Keyboard terbuka: padding bawah = IME saja dan bottom
-            // nav sembunyi, jadi composer Tim menempel tepat di
-            // atas keyboard tanpa area kosong besar (bug v4.3.1).
-            // Tertutup: padding = navigation bar sistem.
-            v.setPadding(baseLeft + bars.left, baseTop + bars.top,
+            root.setPadding(baseLeft + bars.left, baseTop + bars.top,
                     baseRight + bars.right,
                     baseBottom + PanelLayoutPolicy.rootBottomPadding(
-                            bars.bottom, ime.bottom));
+                            bars.bottom, effIme));
             if (bottomNav != null) {
                 bottomNav.setVisibility(
-                        PanelLayoutPolicy.bottomNavVisible(ime.bottom)
+                        PanelLayoutPolicy.bottomNavVisible(effIme)
                                 ? View.VISIBLE : View.GONE);
             }
-            return insets;
         });
-        ViewCompat.requestApplyInsets(root);
     }
 
     private void applyBarColors() {
         // v4.0.2 FC: baris pertama metode ini memanggil dirinya
         // sendiri tanpa henti (StackOverflowError di onCreate).
         if (bottomNav != null) styleBottomNav(bottomNav);
-        WindowInsetsControllerCompat controller =
-                WindowCompat.getInsetsController(getWindow(), getWindow().getDecorView());
-        controller.setAppearanceLightStatusBars(!pal.dark);
-        controller.setAppearanceLightNavigationBars(!pal.dark);
+        // OEM bisa melempar di API insets; warna bar kosmetik,
+        // tidak boleh crash (audit insets v4.3.4).
+        try {
+            WindowInsetsControllerCompat controller =
+                    WindowCompat.getInsetsController(
+                            getWindow(), getWindow().getDecorView());
+            controller.setAppearanceLightStatusBars(!pal.dark);
+            controller.setAppearanceLightNavigationBars(!pal.dark);
+        } catch (Throwable ignored) { }
     }
 
     private NestedScrollView scrollPage(LinearLayout column) {

@@ -23,7 +23,6 @@ import android.content.res.ColorStateList;
 import android.view.ContextThemeWrapper;
 
 import androidx.core.view.ViewCompat;
-import androidx.core.view.WindowInsetsCompat;
 import androidx.core.widget.NestedScrollView;
 
 import com.google.android.material.button.MaterialButton;
@@ -58,6 +57,7 @@ public class FloatingService extends Service {
     // Tinggi keyboard terakhir dari insets panel; panel di-clamp
     // di atasnya dan di atas bottom nav (bug HP v4.3.1).
     private int panelImeBottom;
+    private ImeInsetsWatcher panelImeWatcher;
     private int panelMaxHeightPx;
     private final android.os.Handler handler =
             new android.os.Handler(android.os.Looper.getMainLooper());
@@ -79,6 +79,10 @@ public class FloatingService extends Service {
     };
 
     private void closePanel() {
+        if (panelImeWatcher != null) {
+            panelImeWatcher.detach();
+            panelImeWatcher = null;
+        }
         // Konfirmasi dua ketuk guard tidak bocor ke panel
         // berikutnya (v4.3.3).
         guardConfirmAt = 0;
@@ -243,20 +247,13 @@ public class FloatingService extends Service {
     /** Insets IME panel: keyboard terbuka -> panel menyusut dan
      *  naik di atas keyboard, tidak tertutup di belakangnya. */
     private void watchPanelInsets(View v) {
-        ViewCompat.setOnApplyWindowInsetsListener(v, (view, insets) -> {
-            // Target akhir IME saja: nilai animasi per frame membuat
-            // panel berkedip/bergeser beruntun.
-            int ime = PanelLayoutPolicy.effectiveIme(
-                    insets.isVisible(WindowInsetsCompat.Type.ime()),
-                    insets.getInsetsIgnoringVisibility(
-                            WindowInsetsCompat.Type.ime()).bottom);
+        if (panelImeWatcher != null) panelImeWatcher.detach();
+        panelImeWatcher = ImeInsetsWatcher.attach(v, (bars, ime) -> {
             if (PanelLayoutPolicy.imeTargetChanged(panelImeBottom, ime)) {
                 panelImeBottom = ime;
-                view.post(this::relayoutPanel);
+                v.post(this::relayoutPanel);
             }
-            return insets;
         });
-        ViewCompat.requestApplyInsets(v);
     }
 
     /** Seret panel dari judulnya ke posisi aman; posisi tersimpan

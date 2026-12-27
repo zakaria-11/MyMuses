@@ -26,6 +26,45 @@ def check(name, cond):
     CHECKS.append((name, bool(cond)))
 
 
+BANNED_INSETS_API = "getInsets" + "IgnoringVisibility"
+HELPER = "app/src/main/java/id/jek/museng/ImeInsetsWatcher.java"
+
+
+def scan_insets(files):
+    """files: dict path->isi. Kembalikan daftar pelanggaran."""
+    bad = []
+    for path, text in files.items():
+        if BANNED_INSETS_API in text:
+            bad.append(path + ": API insets maksimum terlarang")
+        for token in ("fitsSystemWindows", "adjustPan",
+                      "SOFT_INPUT_ADJUST_PAN"):
+            if token in text:
+                bad.append(path + ": " + token + " terlarang")
+        if path != HELPER:
+            if "setOnApplyWindowInsetsListener" in text:
+                bad.append(path + ": listener insets di luar helper")
+            if ".getInsets(" in text:
+                bad.append(path + ": getInsets di luar helper")
+            if "WindowInsetsAnimationCompat" in text:
+                bad.append(path + ": animasi insets di luar helper")
+    return bad
+
+
+def collect_insets_files():
+    files = {}
+    for base in ("app/src/main/java", "app/src/main/res"):
+        for dirpath, _dirs, names in os.walk(os.path.join(ROOT, base)):
+            for name in names:
+                full = os.path.join(dirpath, name)
+                rel = os.path.relpath(full, ROOT)
+                with open(full, encoding="utf-8",
+                          errors="replace") as f:
+                    files[rel] = f.read()
+    files["app/src/main/AndroidManifest.xml"] = read(
+        "app/src/main/AndroidManifest.xml")
+    return files
+
+
 def main():
     main_java = read(MAIN)
     bridge = read(BRIDGE)
@@ -147,8 +186,9 @@ def main():
           "guardNeedsConfirm" in floating
           and "guardNeedsConfirm" in main_java
           and "confirmGuardOffAll" in main_java)
-    check("IME target akhir anti-flicker WebView/panel",
-          "effectiveIme" in main_java and "effectiveIme" in floating
+    check("IME target animasi+cache anti-flicker WebView/panel",
+          "ImeInsetsWatcher.attach" in main_java
+          and "ImeInsetsWatcher.attach" in floating
           and "insetsChanged" in main_java)
     check("composer Tim dipin di luar scroll + IME root",
           "teamComposerBar(room)" in main_java
@@ -190,6 +230,29 @@ def main():
           "teamDraft" in main_java
           and "teamComposerFocused" in main_java
           and "fullScroll" in main_java)
+    # --- Insets ketat v4.3.4 (crash OEM query IME maksimum) ---
+    insets_files = collect_insets_files()
+    check("insets: API terlarang absen total + helper tunggal",
+          scan_insets(insets_files) == [])
+    check("insets: fixture listener mentah ditolak gate",
+          scan_insets({HELPER: "ok",
+                       "app/src/main/java/id/jek/museng/Nakal.java":
+                       "ViewCompat.setOnApplyWindowInsetsListener"
+                       "(v, l); insets.getInsets(1);"})
+          != [])
+    check("insets: fixture API terlarang ditolak gate",
+          scan_insets({"app/src/main/java/id/jek/museng/Nakal.java":
+                       "x." + BANNED_INSETS_API + "(1)"}) != [])
+    check("manifest adjustResize tepat satu",
+          manifest.count('android:windowSoftInputMode="adjustResize"')
+          == 1
+          and manifest.count("windowSoftInputMode") == 1)
+    watcher = read(HELPER)
+    check("watcher upperBound+cache orientasi+settle 160ms",
+          "getUpperBound" in watcher
+          and "cacheByOrientation" in watcher
+          and "SETTLE_MS" in watcher
+          and "settleCorrection" in watcher)
     build_manual = read("build-manual.sh")
     check("keystore hilang gagal keras",
           "ALLOW_NEW_KEYSTORE" in build_manual
