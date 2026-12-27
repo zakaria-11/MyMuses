@@ -586,7 +586,7 @@ public class MainActivity extends AppCompatActivity {
         if (fill != null && !fill.isEmpty()) tryFillPending();
     }
 
-    /** Aksi panel melayang (v4.2.0). PIN dicek ulang di sini:
+    /** Aksi panel melayang (v4.2.1). PIN dicek ulang di sini:
      *  intent dari bubble tidak boleh melewati kunci. Aksi latar
      *  (setujui semua, muat ulang, panaskan) tidak mengubah layar
      *  yang sedang dilihat Aja. */
@@ -1301,6 +1301,31 @@ public class MainActivity extends AppCompatActivity {
         return new SafeDialogBuilder(this).setTitle(title);
     }
 
+    /** Warna palette dengan alpha dipaksa pekat: dialog tidak boleh
+     *  transparan, piksel scroll lama membayang di HiOS (video Aja
+     *  v4.2.1: teks ghosting menimpa judul saat scroll). */
+    private int opaque(int color) {
+        return 0xFF000000 | (color & 0x00FFFFFF);
+    }
+
+    /** Isi dialog scroll standar: satu NestedScrollView buram,
+     *  clip tegas, judul tetap di luar area scroll (judul dialog). */
+    private LinearLayout dialogView(LinearLayout col) {
+        col.setBackgroundColor(opaque(pal.surface));
+        return col;
+    }
+
+    private NestedScrollView dialogScroll(LinearLayout col) {
+        col.setBackgroundColor(opaque(pal.surface));
+        NestedScrollView sv = new NestedScrollView(this);
+        sv.setBackgroundColor(opaque(pal.surface));
+        sv.setClipChildren(true);
+        sv.setClipToPadding(true);
+        sv.setFillViewport(true);
+        sv.addView(col, Ui.matchWrap());
+        return sv;
+    }
+
     /** Dialogs must never show on a finishing/destroyed activity
      *  (background threads, stale callbacks) (M12). */
     private final class SafeDialogBuilder extends MaterialAlertDialogBuilder {
@@ -1726,7 +1751,16 @@ public class MainActivity extends AppCompatActivity {
     /** Per-account automation: each session decides for itself. */
     private void showAutomationDialog(Store.Account a) {
         LinearLayout col = Ui.column(this);
-        col.setPadding(Ui.dp(this, 20), Ui.dp(this, 4), Ui.dp(this, 20), 0);
+        col.setPadding(Ui.dp(this, 20), Ui.dp(this, 4), Ui.dp(this, 20), Ui.dp(this, 12));
+        // Status inline tetap terlihat di atas area scroll; toast
+        // menutupi tombol Selesai (video Aja v4.2.1).
+        TextView status = Ui.text(this, "", 12, pal.accent, false);
+        status.setPadding(Ui.dp(this, 20), Ui.dp(this, 2), Ui.dp(this, 20), Ui.dp(this, 4));
+        status.setVisibility(View.GONE);
+        java.util.function.Consumer<String> setStatus = msg -> {
+            status.setText(msg);
+            status.setVisibility(View.VISIBLE);
+        };
         TextView intro = Ui.text(this,
                 "Otomasi hanya berlaku untuk akun \"" + a.name + "\". "
                         + "Akun lain tidak terpengaruh.",
@@ -1739,7 +1773,7 @@ public class MainActivity extends AppCompatActivity {
                 a.autoApprove, v -> {
                     a.autoApprove = v;
                     store.saveAccounts();
-                    if (v) toastLong("Auto-approve aktif untuk " + a.name
+                    if (v) setStatus.accept("Auto-approve aktif untuk " + a.name
                             + ". Muse bisa menjalankan tool tanpa kamu tinjau.");
                 }));
         RadioGroup approveMode = new RadioGroup(this);
@@ -1752,7 +1786,7 @@ public class MainActivity extends AppCompatActivity {
         always.setOnClickListener(v -> {
             a.autoApproveMode = "always";
             store.saveAccounts();
-            toastLong("Mode selalu izinkan: izin jadi permanen untuk tool yang diminta.");
+            setStatus.accept("Mode selalu izinkan: izin jadi permanen untuk tool yang diminta.");
         });
         col.addView(approveMode);
 
@@ -1780,7 +1814,7 @@ public class MainActivity extends AppCompatActivity {
         choiceAgg.setOnClickListener(v -> {
             a.autoChoiceMode = "aggressive";
             store.saveAccounts();
-            toastLong("Mode agresif: opsi pertama dipilih walau maksudnya belum jelas.");
+            setStatus.accept("Mode agresif: opsi pertama dipilih walau maksudnya belum jelas.");
         });
         col.addView(choiceMode);
 
@@ -1820,7 +1854,7 @@ public class MainActivity extends AppCompatActivity {
         });
         wpMuse.setOnClickListener(v -> {
             a.webPermissionMode = "muse"; store.saveAccounts();
-            toastLong("Mic/kamera otomatis hanya untuk muse.ai di akun "
+            setStatus.accept("Mic/kamera otomatis hanya untuk muse.ai di akun "
                     + a.name + ". Situs lain tetap ditanya.");
         });
         wpDeny.setOnClickListener(v -> {
@@ -1836,10 +1870,14 @@ public class MainActivity extends AppCompatActivity {
                     updateKeepAwake();
                 }));
 
-        NestedScrollView sv = new NestedScrollView(this);
-        sv.addView(col);
+        NestedScrollView sv = dialogScroll(col);
+        LinearLayout wrap = Ui.column(this);
+        wrap.setBackgroundColor(opaque(pal.surface));
+        wrap.addView(status);
+        wrap.addView(sv, new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f));
         dialog("Otomasi — " + a.name)
-                .setView(sv)
+                .setView(wrap)
                 .setPositiveButton("Selesai", (d, w) -> render())
                 .setOnDismissListener(d -> render())
                 .show();
@@ -1897,7 +1935,7 @@ public class MainActivity extends AppCompatActivity {
         showValidatedDialog(validatedDialog(
                         isNew ? "Tambah Akun Muse" : "Edit Akun",
                         isNew ? "Tambah & Buka" : "Simpan")
-                .setView(col)
+                .setView(dialogView(col))
                 .setNegativeButton("Batal", null), () -> {
             String n = name.getText().toString().trim();
             if (n.isEmpty()) {
@@ -2134,7 +2172,7 @@ public class MainActivity extends AppCompatActivity {
         showValidatedDialog(validatedDialog(
                         existing == null ? "Tambah Prompt" : "Edit Prompt",
                         "Simpan")
-                .setView(col)
+                .setView(dialogView(col))
                 .setNegativeButton("Batal", null), () -> {
             String t = title.getText().toString().trim();
             String b = body.getText().toString().trim();
@@ -2188,8 +2226,7 @@ public class MainActivity extends AppCompatActivity {
             boxes.add(cb);
             col.addView(cb);
         }
-        NestedScrollView sv = new NestedScrollView(this);
-        sv.addView(col);
+        NestedScrollView sv = dialogScroll(col);
         showValidatedDialog(validatedDialog("Broadcast Prompt", "Mulai")
                 .setView(sv)
                 .setNegativeButton("Batal", null), () -> {
@@ -2261,9 +2298,9 @@ public class MainActivity extends AppCompatActivity {
         sw.setContentDescription(title);
         int[][] states = {{android.R.attr.state_checked}, {}};
         sw.setThumbTintList(new ColorStateList(states,
-                new int[]{pal.accent, pal.muted}));
+                new int[]{pal.onAccent, pal.muted}));
         sw.setTrackTintList(new ColorStateList(states,
-                new int[]{pal.surfaceAlt, pal.surfaceAlt}));
+                new int[]{pal.accent, pal.border}));
         final boolean[] state = {checked};
         Runnable apply = () -> {
             state[0] = !state[0];
@@ -2284,36 +2321,32 @@ public class MainActivity extends AppCompatActivity {
     }
 
     private MaterialRadioButton radio(String label, boolean checked) {
-        MaterialRadioButton r = new MaterialRadioButton(this) {
-            @Override
-            public void setChecked(boolean value) {
-                super.setChecked(value);
-                setText((value ? "●  " : "○  ") + label);
-                setTextColor(value ? pal.accent : pal.text);
-                invalidate();
-            }
-        };
-        r.setButtonDrawable(null);
+        // Standar Material, TANPA prefix teks custom. ID wajib:
+        // RadioGroup melacak pilihan terpilih lewat view ID, radio
+        // programatik tanpa ID membuat dua radio tampak terpilih
+        // sekaligus (video Aja v4.2.1).
+        MaterialRadioButton r = new MaterialRadioButton(this);
+        r.setId(View.generateViewId());
+        r.setText(label);
         r.setTextColor(pal.text);
-        r.setPadding(Ui.dp(this, 8), Ui.dp(this, 7), Ui.dp(this, 8), Ui.dp(this, 7));
+        r.setButtonTintList(new ColorStateList(
+                new int[][]{{android.R.attr.state_checked}, {}},
+                new int[]{pal.accent, pal.muted}));
+        r.setPadding(Ui.dp(this, 4), Ui.dp(this, 7), Ui.dp(this, 8), Ui.dp(this, 7));
         r.setChecked(checked);
         return r;
     }
 
 
     private MaterialCheckBox checkBox(String label, boolean checked) {
-        MaterialCheckBox cb = new MaterialCheckBox(this) {
-            @Override
-            public void setChecked(boolean value) {
-                super.setChecked(value);
-                setText((value ? "☑  " : "☐  ") + label);
-                setTextColor(value ? pal.accent : pal.text);
-                invalidate();
-            }
-        };
-        cb.setButtonDrawable(null);
+        MaterialCheckBox cb = new MaterialCheckBox(this);
+        cb.setId(View.generateViewId());
+        cb.setText(label);
         cb.setTextColor(pal.text);
-        cb.setPadding(Ui.dp(this, 8), Ui.dp(this, 8), Ui.dp(this, 8), Ui.dp(this, 8));
+        cb.setButtonTintList(new ColorStateList(
+                new int[][]{{android.R.attr.state_checked}, {}},
+                new int[]{pal.accent, pal.muted}));
+        cb.setPadding(Ui.dp(this, 4), Ui.dp(this, 8), Ui.dp(this, 8), Ui.dp(this, 8));
         cb.setChecked(checked);
         return cb;
     }
@@ -2760,7 +2793,7 @@ public class MainActivity extends AppCompatActivity {
 
         LinearLayout updateRow = Ui.row(this);
         updateRow.setPadding(0, Ui.dp(this, 14), 0, 0);
-        updateRow.addView(Ui.text(this, "Versi terpasang: 4.2.0", 14, pal.text, false),
+        updateRow.addView(Ui.text(this, "Versi terpasang: 4.2.1", 14, pal.text, false),
                 Ui.weight());
         MaterialButton updateBtn = ghostButton("Cek update");
         updateBtn.setOnClickListener(v -> checkForUpdate());
@@ -2879,7 +2912,7 @@ public class MainActivity extends AppCompatActivity {
         col.addView(backupCard);
 
         TextView about = Ui.text(this,
-                "My Muses v4.2.0 \u00b7 "
+                "My Muses v4.2.1 \u00b7 "
                         + (multiProfile ? "isolasi MULTI_PROFILE aktif"
                                         : "mode kompatibilitas cookie terenkripsi")
                         + "\nApp ini membuka muse.ai di WebView per akun; "
@@ -2910,7 +2943,7 @@ public class MainActivity extends AppCompatActivity {
         col.addView(pin2);
         MaterialAlertDialogBuilder b = validatedDialog(
                         store.hasPin() ? "Ubah PIN" : "Atur PIN", "Simpan")
-                .setView(col)
+                .setView(dialogView(col))
                 .setNegativeButton("Batal", null);
         if (store.hasPin()) {
             b.setNeutralButton("Hapus PIN", null);
@@ -3113,7 +3146,7 @@ public class MainActivity extends AppCompatActivity {
         showValidatedDialog(validatedDialog(
                         global ? "Proxy Semua Akun" : "Proxy — " + account.name,
                         "Simpan & Terapkan")
-                .setView(col)
+                .setView(dialogView(col))
                 .setNegativeButton("Batal", null), () -> {
             int portValue;
             try {
@@ -3245,7 +3278,7 @@ public class MainActivity extends AppCompatActivity {
         }).start();
     }
 
-    private static final String CURRENT_VERSION = "4.2.0";
+    private static final String CURRENT_VERSION = "4.2.1";
 
     private void checkForUpdate() {
         if (updateCheckInFlight) {
@@ -3607,7 +3640,7 @@ public class MainActivity extends AppCompatActivity {
         return "○ Tidur";
     }
 
-    // ---- Otomasi ringkas (v4.2.0): jalan pintas semua akun ----
+    // ---- Otomasi ringkas (v4.2.1): jalan pintas semua akun ----
     // Satu sumber kebenaran tetap Store per akun; panel melayang
     // menulis field yang sama. State jujur: semua on / sebagian /
     // semua off, tidak pernah mengklaim ON bila baru sebagian.
@@ -3953,8 +3986,7 @@ public class MainActivity extends AppCompatActivity {
                 12, pal.warn, false);
         warn.setPadding(0, Ui.dp(this, 6), 0, 0);
         col.addView(warn);
-        NestedScrollView sv = new NestedScrollView(this);
-        sv.addView(col);
+        NestedScrollView sv = dialogScroll(col);
         AlertDialog dlg = dialog("Diskusi 2 akun — " + room.name)
                 .setView(sv)
                 .setPositiveButton("Mulai diskusi", null)
@@ -4787,8 +4819,7 @@ public class MainActivity extends AppCompatActivity {
             boxes.add(cb);
             col.addView(cb);
         }
-        NestedScrollView sv = new NestedScrollView(this);
-        sv.addView(col);
+        NestedScrollView sv = dialogScroll(col);
         showValidatedDialog(validatedDialog(
                         existing == null ? "Buat Ruangan" : "Edit Ruangan",
                         "Simpan")
@@ -4892,7 +4923,7 @@ public class MainActivity extends AppCompatActivity {
         col.addView(question);
         col.addView(options);
         showValidatedDialog(validatedDialog("Buat Polling", "Buat")
-                .setView(col)
+                .setView(dialogView(col))
                 .setNegativeButton("Batal", null), () -> {
             String q = question.getText().toString().trim();
             List<String> opts = new ArrayList<>();
@@ -5007,8 +5038,7 @@ public class MainActivity extends AppCompatActivity {
             group.addView(r);
         }
         col.addView(group);
-        NestedScrollView sv = new NestedScrollView(this);
-        sv.addView(col);
+        NestedScrollView sv = dialogScroll(col);
         showValidatedDialog(validatedDialog("Minta Approval", "Buat kartu")
                 .setView(sv)
                 .setNegativeButton("Batal", null), () -> {
@@ -5096,8 +5126,7 @@ public class MainActivity extends AppCompatActivity {
             group.addView(r);
         }
         col.addView(group);
-        NestedScrollView sv = new NestedScrollView(this);
-        sv.addView(col);
+        NestedScrollView sv = dialogScroll(col);
         showValidatedDialog(validatedDialog("Tambah Stok Konten", "Tambah")
                 .setView(sv)
                 .setNegativeButton("Batal", null), () -> {
@@ -5180,8 +5209,7 @@ public class MainActivity extends AppCompatActivity {
         col.addView(title);
         col.addView(category);
         col.addView(body);
-        NestedScrollView sv = new NestedScrollView(this);
-        sv.addView(col);
+        NestedScrollView sv = dialogScroll(col);
         showValidatedDialog(validatedDialog(
                         existing == null ? "Tambah Skill" : "Edit Skill",
                         "Simpan")
@@ -5639,7 +5667,7 @@ public class MainActivity extends AppCompatActivity {
         }
     }
 
-    // ---- Satu tombol "Setujui semua izin" (v4.2.0) ----
+    // ---- Satu tombol "Setujui semua izin" (v4.2.1) ----
     // Sapuan berurutan satu per satu memakai tab parkir yang ada.
     // Hanya chat yang termuat di tab akun yang bisa diproses;
     // akun tidur dibuka sesinya di latar bergiliran dalam batas
@@ -6699,7 +6727,7 @@ public class MainActivity extends AppCompatActivity {
 
         @Override
         public void onPermissionRequest(PermissionRequest request) {
-            // Izin browser otomatis per akun (v4.2.0), keputusan
+            // Izin browser otomatis per akun (v4.2.1), keputusan
             // murni di WebPermissionPolicy: mode ask/muse/deny.
             // Mic/kamera hanya auto-izinkan untuk https muse.ai
             // pada mode muse; situs lain selalu ditanya dengan

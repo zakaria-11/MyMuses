@@ -1,4 +1,4 @@
-# My Muses v4.2.0
+# My Muses v4.2.1
 
 Manajer multi-akun Muse untuk Android. Tiap akun punya tab WebView dengan
 sesi login terisolasi, jadi pindah akun tidak perlu login ulang.
@@ -7,7 +7,7 @@ Package baru `id.jek.museng` — bisa dipasang berdampingan dengan
 museng-switcher lama (`org.museswitcher.plus`) untuk dibandingkan.
 Karena package berbeda, akun perlu login sekali lagi di app ini.
 
-- **Panel melayang + satu tombol semua izin (v4.2.0):** bubble
+- **Panel melayang + satu tombol semua izin (v4.2.1):** bubble
   membuka panel berisi ringkasan nyata (akun, sesi aktif n/maks,
   izin menunggu — tanpa persen token palsu), tombol besar
   **Setujui semua izin** (juga di HUB tab Tim), grid aksi
@@ -23,7 +23,7 @@ Karena package berbeda, akun perlu login sekali lagi di app ini.
   tab akun tidak bisa diproses dan dinyatakan apa adanya.
   Tidak ada Bank API Key: app tidak menyimpan API key; diganti
   aksi nyata Pengaturan.
-- **Izin browser otomatis per akun (v4.2.0):** mode Tanya dulu
+- **Izin browser otomatis per akun (v4.2.1):** mode Tanya dulu
   (default aman) / Izinkan muse.ai saja / Tolak semua untuk
   mic/kamera. Situs selain muse.ai selalu ditanya dengan nama
   origin. Lokasi selalu ditolak; notifikasi web tidak punya
@@ -216,7 +216,7 @@ Karena package berbeda, akun perlu login sekali lagi di app ini.
 ## Build
 
 `./build-manual.sh` (javac + aapt2 + d8 + apksigner, tanpa Gradle daemon)
-menghasilkan `~/workspace/your_files/MyMuses-v4.2.0.apk` dan menjalankan `tests/verify-apk.py` di akhir build.
+menghasilkan `~/workspace/your_files/MyMuses-v4.2.1.apk` dan menjalankan `tests/verify-apk.py` di akhir build.
 Dependensi AndroidX/Material diunduh dari Maven resmi oleh
 `build-manual.py` (daftar pin hasil resolusi Gradle) dan resource
 library digabung `merge-res.py`, setara build Gradle/CI.
