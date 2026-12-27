@@ -34,7 +34,7 @@ $BT/aapt2 link -o build-manual/base.apk -I $AJ \
   --manifest app/src/main/AndroidManifest.xml \
   -A app/src/main/assets \
   --java build-manual/gen --min-sdk-version 29 --target-sdk-version 35 \
-  --version-code 310 --version-name 3.1.0 build-manual/res.zip
+  --version-code 322 --version-name 3.2.2 build-manual/res.zip
 
 rm -rf build-manual/classes build-manual/app-classes.jar build-manual/classes.dex
 mkdir -p build-manual/classes
@@ -64,8 +64,8 @@ $BT/zipalign -f 4 build-manual/unsigned.apk build-manual/aligned.apk
   -validity 10000 -dname 'CN=Android Debug,O=Android,C=US'
 mkdir -p "$HOME/workspace/your_files"
 $BT/apksigner sign --ks build-manual/debug.keystore --ks-pass pass:android \
-  --key-pass pass:android --out "$HOME/workspace/your_files/MyMuses-v3.1.0.apk" \
+  --key-pass pass:android --out "$HOME/workspace/your_files/MyMuses-v3.2.2.apk" \
   build-manual/aligned.apk
-$BT/apksigner verify --print-certs "$HOME/workspace/your_files/MyMuses-v3.1.0.apk" | head -n 3
-ls -lh "$HOME/workspace/your_files/MyMuses-v3.1.0.apk"
+$BT/apksigner verify --print-certs "$HOME/workspace/your_files/MyMuses-v3.2.2.apk" | head -n 3
+ls -lh "$HOME/workspace/your_files/MyMuses-v3.2.2.apk"
 echo BUILD_OK

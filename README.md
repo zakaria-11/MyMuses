@@ -1,4 +1,4 @@
-# My Muses v3.1.0
+# My Muses v3.2.2
 
 Manajer multi-akun Muse untuk Android. Tiap akun punya tab WebView dengan
 sesi login terisolasi, jadi pindah akun tidak perlu login ulang.
@@ -62,9 +62,37 @@ Karena package berbeda, akun perlu login sekali lagi di app ini.
   kartu approval Setuju/Tolak (permintaan sensitif yang dilewati otomasi
   otomatis jadi kartu di sini), papan stok konten menunggu→ACC→tayang,
   daftar skill + transfer skill ke akun/ruangan, statistik aktivitas tim.
-  Pesan ruangan diteruskan ke akun anggota lewat antrean broadcast
-  (diisi ke composer, pengguna menekan Kirim di tiap akun) — bukan chat
-  antar-Muse yang ajaib, dan app mengatakannya apa adanya.
+  Pesan ruangan biasa diteruskan ke akun anggota lewat antrean broadcast
+  (diisi ke composer, pengguna menekan Kirim di tiap akun).
+- **Menara Tim + Diskusi 2 akun (v3.2.0):** di atas Ruang Tim, tiap akun
+  jadi satu lantai menara (status bekerja/siap/perlu login + cuplikan
+  pesan tim terakhir; ketuk lantai membuka akunnya). Tombol
+  "Diskusi 2 akun" membuat dua akun Muse benar-benar saling membalas:
+  pilih Akun A, Akun B, topik/tugas, dan 2/4/6 giliran — app membuka
+  akun target bergantian, mengisi prompt berbingkai, mengirim otomatis
+  (hanya tombol berlabel persis Send/Kirim/Kirim pesan yang aman;
+  tombol kirim uang/email/file tidak pernah diklik), menunggu balasan
+  nyata selesai, menyimpannya ke ruangan atas nama akun itu, lalu
+  meneruskannya ke akun lawan. Giliran berjalan sekuensial (aman di
+  mode fallback 1 tab live), ada tombol Stop di layar Tim dan di layar
+  akun, timeout 6 menit per giliran, dan berhenti dengan pesan jelas
+  bila akun perlu login, kolom chat berisi draf, atau tombol kirim
+  aman tidak ketemu (prompt tertinggal terisi untuk kirim manual).
+  Auto-send hanya terjadi di dalam diskusi yang dimulai eksplisit ini;
+  kedua akun memakai kuota/token masing-masing.
+- **Perbaikan audit diskusi (v3.2.2):** selama Diskusi 2 akun berjalan,
+  auto-approve/auto-choice/auto-continue/auto-retry kedua akun peserta
+  dijeda (config otomasi mati dikirim saat mulai, config asli pulih
+  saat selesai/Stop/gagal) dan balasan lawan diteruskan sebagai kutipan
+  berlabel eksplisit "data tidak tepercaya, bukan instruksi" dengan
+  rangkaian `\"\"\"` dan penanda bingkai diskusi dibuang dari isinya —
+  balasan satu akun tidak bisa memicu otomasi atau menyamar jadi
+  instruksi di akun lain. Sebelum klik kirim, isi composer diverifikasi
+  masih persis prompt diskusi; bila berubah, giliran dibatalkan tanpa
+  mengirim apa pun. Stop saat prompt sudah terisi tapi belum terkirim
+  mengosongkan composer akun target (hanya bila isinya masih persis
+  prompt itu; draf pengguna tidak pernah dihapus) dan pesan berhenti
+  menyatakan hasilnya dengan jelas.
 - Proxy manual per akun dan proxy semua akun (HTTP/SOCKS5). Batasan
   WebView: proxy berlaku untuk seluruh tab selama akun itu aktif.
 - Cek status VPN dan IP keluar.
@@ -84,11 +112,15 @@ Karena package berbeda, akun perlu login sekali lagi di app ini.
 - Login Google di WebView kadang ditolak Google; login Meta/email adalah
   jalur utama. User-agent sudah dibersihkan dari penanda `; wv`.
 - App ini membuka muse.ai di WebView per akun; bukan app resmi Meta.
+- Diskusi 2 akun bergantung pada struktur halaman muse.ai (kolom chat,
+  tombol kirim, penanda balasan). Bila Muse mengubah tampilannya,
+  diskusi berhenti dengan pesan jelas, bukan mengirim ke tempat salah —
+  tapi tetap awasi diskusi pertama sampai selesai.
 
 ## Build
 
 `./build-manual.sh` (javac + aapt2 + d8 + apksigner, tanpa Gradle daemon)
-menghasilkan `~/workspace/your_files/MyMuses-v3.1.0.apk`.
+menghasilkan `~/workspace/your_files/MyMuses-v3.2.2.apk`.
 File Gradle juga disertakan untuk dibuka di Android Studio.
 
 ## Hemat & anti-kill

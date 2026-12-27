@@ -17,6 +17,14 @@
   var retryStreak = 0;
   var lastRetryAt = 0;
   var scanTimer = null;
+  // Set by the native side while a 2-account discussion runs: the
+  // other account's reply is untrusted input, so auto-approve /
+  // auto-choice / auto-continue / auto-retry must not act on it.
+  var automationPaused = false;
+  window.__musengSetAutomationPaused = function (v) {
+    automationPaused = !!v;
+    return automationPaused ? 'PAUSED' : 'ACTIVE';
+  };
 
   function post(type, data) {
     try {
@@ -520,7 +528,7 @@
         lastStateHash = hash;
         post('state', { authState: auth, botState: bot, url: location.href });
       }
-      if (auth === 'authenticated') {
+      if (auth === 'authenticated' && !automationPaused) {
         var before = lastActionAt;
         if (cfg.autoApprove) tryAutoApprove(cfg);
         if (lastActionAt === before) tryAutoChoice(cfg, working);
@@ -538,17 +546,23 @@
     setTimeout(scan, delay || 0);
   }
 
-  // Fill the chat composer without sending. Returns OK / NOT_FOUND.
-  window.__musengFillComposer = function (msg) {
-    try {
-      var candidates = document.querySelectorAll(
-        'textarea:not([disabled]), [contenteditable="true"][role="textbox"], ' +
-        '[contenteditable="true"], input[type="text"]:not([disabled])');
-      var el = null;
-      for (var i = candidates.length - 1; i >= 0; i--) {
-        if (isVisible(candidates[i])) { el = candidates[i]; break; }
-      }
-      if (!el) return 'NOT_FOUND';
+  function findComposer() {
+    var candidates = document.querySelectorAll(
+      'textarea:not([disabled]), [contenteditable="true"][role="textbox"], ' +
+      '[contenteditable="true"], input[type="text"]:not([disabled])');
+    for (var i = candidates.length - 1; i >= 0; i--) {
+      if (isVisible(candidates[i])) return candidates[i];
+    }
+    return null;
+  }
+
+  function composerText(el) {
+    if (!el) return '';
+    var v = el.value != null ? el.value : (el.innerText || el.textContent || '');
+    return String(v);
+  }
+
+  function fillComposerEl(el, msg) {
       el.focus();
       if (el.tagName === 'TEXTAREA' || el.tagName === 'INPUT') {
         var proto = el.tagName === 'TEXTAREA'
@@ -569,9 +583,246 @@
             { bubbles: true, inputType: 'insertText', data: msg }));
         }
       }
+  }
+
+  // Fill the chat composer without sending. Returns OK / NOT_FOUND.
+  window.__musengFillComposer = function (msg) {
+    try {
+      var el = findComposer();
+      if (!el) return 'NOT_FOUND';
+      fillComposerEl(el, msg);
       return 'OK';
     } catch (e) {
       return 'ERR:' + String(e);
+    }
+  };
+
+  // ---- Discussion auto-send (only ever called by the native side
+  // inside a 2-account discussion the user explicitly started) ----
+  // A send button is safe ONLY when its whole label is a plain chat
+  // send label. Anything carrying another object (uang/email/file/…)
+  // or another action is never clicked, even if it contains "kirim".
+  var SAFE_SEND_LABELS = [
+    'send', 'kirim', 'send message', 'kirim pesan', 'send prompt',
+    'kirim prompt', 'send chat', 'kirim chat'
+  ];
+  var DANGEROUS_SEND_CUES = [
+    'uang', 'money', 'email', 'bayar', 'pay', 'payment', 'transfer',
+    'delete', 'hapus', 'remove', 'file', 'lokasi', 'location',
+    'password', 'sandi', 'otp', 'verifikasi', 'verification',
+    'checkout', 'beli', 'buy', 'order', 'pesan sekarang', 'submit order',
+    'bagikan', 'share', 'install', 'pasang', 'download', 'unduh',
+    'reset', 'format', 'tutup akun', 'close account'
+  ];
+
+  // Pure decision used by findSendButton and by tests.
+  // Returns 'safe' | 'danger' | null.
+  function classifySendLabel(label) {
+    var l = normalize(label);
+    if (!l || l.length > 40) return null;
+    if (SAFE_SEND_LABELS.indexOf(l) >= 0) return 'safe';
+    if (containsAny(l, DANGEROUS_SEND_CUES)) return 'danger';
+    if (containsAny(l, SENSITIVE_CUES)) return 'danger';
+    return null;
+  }
+
+  function sharesAncestor(a, b, levels) {
+    var seen = [];
+    var node = a;
+    for (var i = 0; i < levels && node; i++) {
+      seen.push(node);
+      node = node.parentElement;
+    }
+    node = b;
+    for (var j = 0; j < levels && node; j++) {
+      if (seen.indexOf(node) >= 0) return true;
+      node = node.parentElement;
+    }
+    return false;
+  }
+
+  function findSendButton(composer) {
+    var nodes = document.querySelectorAll(
+      'button, [role="button"], input[type="submit"]');
+    var best = null;
+    var bestScore = Infinity;
+    var cr = composer && composer.getBoundingClientRect
+      ? composer.getBoundingClientRect() : null;
+    for (var i = 0; i < nodes.length; i++) {
+      var el = nodes[i];
+      if (!isVisible(el)) continue;
+      if (inChatContent(el)) continue;
+      if (classifySendLabel(labelOf(el)) !== 'safe') continue;
+      var score = 0;
+      if (cr) {
+        var r = el.getBoundingClientRect();
+        var dx = (r.left + r.width / 2) - (cr.left + cr.width / 2);
+        var dy = (r.top + r.height / 2) - (cr.top + cr.height / 2);
+        score = Math.sqrt(dx * dx + dy * dy);
+        // The real composer send button sits next to the composer,
+        // usually inside the same container; far-away lookalikes lose.
+        if (!sharesAncestor(el, composer, 6)) score += 600;
+        if (Math.abs(dy) > 220) score += 600;
+      }
+      if (score < bestScore) { bestScore = score; best = el; }
+    }
+    return best;
+  }
+
+  function clickElement(el) {
+    try { el.focus(); } catch (e) { /* ignore */ }
+    try {
+      var opts = { bubbles: true, cancelable: true, view: window };
+      el.dispatchEvent(new PointerEvent('pointerdown', opts));
+      el.dispatchEvent(new MouseEvent('mousedown', opts));
+      el.dispatchEvent(new PointerEvent('pointerup', opts));
+      el.dispatchEvent(new MouseEvent('mouseup', opts));
+    } catch (e) { /* PointerEvent may not exist everywhere */ }
+    el.click();
+  }
+
+  // Fill + send. Returns:
+  // 'SENT'         safe send button clicked
+  // 'SENT_ENTER'   no safe button; Enter dispatched (native verifies
+  //                the composer actually cleared / Muse started)
+  // 'FILLED_NO_SEND' text is in the composer, nothing was sent
+  // 'COMPOSER_BUSY'  user draft already in composer; left untouched
+  // 'NOT_FOUND'    no composer on the page
+  window.__musengSendComposer = function (msg) {
+    try {
+      var el = findComposer();
+      if (!el) return 'NOT_FOUND';
+      var existing = composerText(el).trim();
+      if (existing && existing !== String(msg).trim()) return 'COMPOSER_BUSY';
+      if (!existing) fillComposerEl(el, msg);
+      if (!composerText(el).trim()) return 'FILLED_NO_SEND';
+      return clickSendEl(el);
+    } catch (e) {
+      return 'ERR:' + String(e);
+    }
+  };
+
+  // Click the safe send button for text already in the composer
+  // (native side fills first, waits ~1s so the UI can enable the
+  // button, then calls this). Same return values as above.
+  // When expected text is given (discussion turns), the composer
+  // must still contain exactly that text; if the user typed over it
+  // or the page changed it, nothing is sent ('COMPOSER_CHANGED').
+  window.__musengClickSend = function (expected) {
+    try {
+      var el = findComposer();
+      if (!el) return 'NOT_FOUND';
+      var current = composerText(el).replace(/\r\n/g, '\n').trim();
+      if (!current) return 'FILLED_NO_SEND';
+      if (expected != null
+          && current !== String(expected).replace(/\r\n/g, '\n').trim()) {
+        return 'COMPOSER_CHANGED';
+      }
+      return clickSendEl(el);
+    } catch (e) {
+      return 'ERR:' + String(e);
+    }
+  };
+
+  // Clear the composer only if it still holds exactly the expected
+  // (unsent discussion) prompt. Returns 'CLEARED' / 'CHANGED' /
+  // 'NOT_FOUND'. A user draft typed over it is never erased.
+  window.__musengClearComposerIf = function (expected) {
+    try {
+      var el = findComposer();
+      if (!el) return 'NOT_FOUND';
+      var current = composerText(el).replace(/\r\n/g, '\n').trim();
+      if (current !== String(expected).replace(/\r\n/g, '\n').trim()) {
+        return 'CHANGED';
+      }
+      fillComposerEl(el, '');
+      return composerText(el).trim() ? 'CHANGED' : 'CLEARED';
+    } catch (e) {
+      return 'ERR:' + String(e);
+    }
+  };
+
+  function clickSendEl(el) {
+      var btn = findSendButton(el);
+      if (btn) {
+        clickElement(btn);
+        lastActionAt = Date.now();
+        return 'SENT';
+      }
+      try {
+        el.focus();
+        var types = ['keydown', 'keypress', 'keyup'];
+        for (var i = 0; i < types.length; i++) {
+          el.dispatchEvent(new KeyboardEvent(types[i], {
+            key: 'Enter', code: 'Enter', keyCode: 13, which: 13,
+            bubbles: true, cancelable: true
+          }));
+        }
+        lastActionAt = Date.now();
+        return 'SENT_ENTER';
+      } catch (e) {
+        return 'FILLED_NO_SEND';
+      }
+  }
+
+  function isWorkingNow() {
+    return !!document.querySelector(
+      '[aria-label*="Stop"], [aria-label*="stop"], [aria-label*="Berhenti"], ' +
+      '[aria-label*="berhenti"], [data-testid*="stop"]');
+  }
+
+  function needsAuthNow() {
+    try {
+      var bodyText = (document.body && document.body.innerText) || '';
+      var lower = bodyText.toLowerCase();
+      var hasPassword = !!document.querySelector('input[type="password"]');
+      return (lower.indexOf('sign in') >= 0 || lower.indexOf('log in') >= 0 ||
+              lower.indexOf('masuk') >= 0 || lower.indexOf('login') >= 0) &&
+             (lower.indexOf('continue with') >= 0 ||
+              lower.indexOf('lanjutkan dengan') >= 0 || hasPassword);
+    } catch (e) {
+      return false;
+    }
+  }
+
+  // Last assistant message text ('' when none is readable yet).
+  window.__musengLastReply = function () {
+    try {
+      var nodes = document.querySelectorAll(
+        '[data-message-author-role="assistant"]');
+      for (var i = nodes.length - 1; i >= 0; i--) {
+        var t = (nodes[i].innerText || nodes[i].textContent || '').trim();
+        if (t.length >= 2) return t.slice(0, 4000);
+      }
+      // Fallback: last rendered markdown/article block. The native
+      // side compares against a pre-send baseline and rejects text
+      // containing the discussion frame, so the user's own prompt
+      // echo is not mistaken for a reply.
+      var blocks = document.querySelectorAll('.markdown, article');
+      for (var j = blocks.length - 1; j >= 0; j--) {
+        var b = (blocks[j].innerText || blocks[j].textContent || '').trim();
+        if (b.length >= 2) return b.slice(0, 4000);
+      }
+      return '';
+    } catch (e) {
+      return '';
+    }
+  };
+
+  // One-call probe for the native discussion engine.
+  window.__musengProbe = function () {
+    try {
+      var el = findComposer();
+      return JSON.stringify({
+        composer: !!el,
+        composerEmpty: el ? !composerText(el).trim() : false,
+        working: isWorkingNow(),
+        needsAuth: needsAuthNow(),
+        lastReply: window.__musengLastReply()
+      });
+    } catch (e) {
+      return JSON.stringify({ composer: false, composerEmpty: false,
+        working: false, needsAuth: false, lastReply: '' });
     }
   };
 
@@ -656,5 +907,6 @@
 
   // Exposed for automated tests only.
   window.__musengTest = { normalize: normalize, classify: classify,
-                          classifyChoice: classifyChoice, pickChoice: pickChoice };
+                          classifyChoice: classifyChoice, pickChoice: pickChoice,
+                          classifySendLabel: classifySendLabel };
 })();
