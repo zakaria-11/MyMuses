@@ -1,4 +1,4 @@
-# My Muses v3.2.2
+# My Muses v3.2.3
 
 Manajer multi-akun Muse untuk Android. Tiap akun punya tab WebView dengan
 sesi login terisolasi, jadi pindah akun tidak perlu login ulang.
@@ -95,7 +95,36 @@ Karena package berbeda, akun perlu login sekali lagi di app ini.
   menyatakan hasilnya dengan jelas.
 - Proxy manual per akun dan proxy semua akun (HTTP/SOCKS5). Batasan
   WebView: proxy berlaku untuk seluruh tab selama akun itu aktif.
-- Cek status VPN dan IP keluar.
+- Cek status VPN dan IP keluar (IP langsung aplikasi, bukan via
+  proxy WebView — diberi label apa adanya).
+- **Perbaikan audit menyeluruh (v3.2.3):** ganti tema/wallpaper/
+  transparansi tidak lagi me-recreate activity (tab hangat, diskusi,
+  dan status PIN tidak ikut mati); callback handler dibatalkan saat
+  activity dihancurkan; data bubble dan layar utama tidak lagi
+  saling menimpa (reload sebelum simpan); otomasi/status tab latar
+  tetap jalan pada interval lambat; prompt cepat tidak pernah
+  menimpa draf dan hanya mengisi kolom chat sungguhan (bukan kolom
+  cari); tab yang sedang bekerja / peserta diskusi / target
+  broadcast tidak dievict; diskusi punya watchdog per tahap dan
+  Stop selalu berfungsi; proxy hanya dilaporkan aktif setelah
+  benar-benar diterapkan dan tidak me-reload tab yang bekerja;
+  profil overlay ephemeral selalu dihapus di semua jalur tutup.
+  Keamanan: PIN bubble kedaluwarsa sungguhan (grace 2 menit,
+  dicek di tiap aksi panel, panel menutup sendiri saat kedaluwarsa);
+  konteks auto-approve per kartu (Deny harus satu kartu, label
+  tombol tidak memvalidasi dirinya, merge/push/publish/upload/
+  deploy ikut sensitif); fungsi bridge wajib token dan hanya
+  diinjeksi di https muse.ai; semua unduhan dikonfirmasi
+  (nama + host), ekstensi berbahaya dan >25 MB ditolak, cookie
+  hanya untuk host sesi; update hanya dari host GitHub dengan nama
+  asset `MyMuses-v<versi>.apk` dan receiver tidak diekspor;
+  redirect overlay ke sesi Muse butuh konfirmasi; otomasi peserta
+  diskusi tetap dijeda sampai tab idle tanpa kartu pending atau
+  akun dibuka manual; impor backup dibatasi 2 MB di thread latar
+  dengan cap/clamp, remap ID tim, dan laporan parsial. Cookie pihak
+  ketiga di tab akun sengaja tetap aktif: mematikannya berisiko
+  memutus login Meta/Google dan belum bisa diverifikasi tanpa uji
+  HP fisik (tab overlay tetap tanpa cookie pihak ketiga).
 - Shizuku opsional: sekali ketuk menyiapkan izin overlay, notifikasi,
   mic/kamera, install update, dan whitelist baterai. App tetap jalan
   tanpa Shizuku.
@@ -120,12 +149,12 @@ Karena package berbeda, akun perlu login sekali lagi di app ini.
 ## Build
 
 `./build-manual.sh` (javac + aapt2 + d8 + apksigner, tanpa Gradle daemon)
-menghasilkan `~/workspace/your_files/MyMuses-v3.2.2.apk`.
+menghasilkan `~/workspace/your_files/MyMuses-v3.2.3.apk`.
 File Gradle juga disertakan untuk dibuka di Android Studio.
 
 ## Hemat & anti-kill
 
-- APK ±177 KB (app contoh lama ±15,8 MB — sekitar 89x lebih kecil),
+- APK ±213 KB (app contoh lama ±15,8 MB — sekitar 89x lebih kecil),
   tanpa Compose/framework UI berat; UI native programmatic.
 - Tab akun idle di latar di-pause (timer JS beku, CPU mendekati nol) dan
   prioritas renderer-nya dilepas agar Android bisa merebut memori tab

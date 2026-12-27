@@ -64,40 +64,63 @@ public final class CookieSnapshots {
     }
 
     public static void restore(Context ctx, String accountId) {
+        restore(ctx, accountId, null);
+    }
+
+    /** Restore is asynchronous: setCookie must wait for the
+     *  removeAllCookies callback, otherwise the removal can land
+     *  after the restore and wipe the session just restored.
+     *  onDone runs on the main thread when cookies are in place. */
+    public static void restore(Context ctx, String accountId,
+                               Runnable onDone) {
         try {
             CookieManager cm = CookieManager.getInstance();
-            cm.removeAllCookies(null);
-            try { WebStorage.getInstance().deleteAllData(); } catch (Throwable ignored) { }
-            String stored = prefs(ctx).getString(accountId, null);
-            if (stored == null) {
-                cm.flush();
-                return;
-            }
-            JSONObject map = new JSONObject(decrypt(stored));
-            Iterator<String> keys = map.keys();
-            while (keys.hasNext()) {
-                String url = keys.next();
-                // Only restore URLs in the current narrow allowlist;
-                // older snapshots may contain broader IdP hosts.
-                boolean allowed = false;
-                for (String u : SESSION_URLS) if (u.equals(url)) { allowed = true; break; }
-                if (!allowed) continue;
-                String host = android.net.Uri.parse(url).getHost();
-                for (String pair : map.getString(url).split(";")) {
-                    String cookie = pair.trim();
-                    if (cookie.isEmpty() || !cookie.contains("=")) continue;
-                    // HttpOnly restored (M3): session cookies must not
-                    // become readable from document.cookie. No Expires:
-                    // we never extend a cookie's lifetime beyond what
-                    // the server set (getCookie cannot report it).
-                    String value = cookie
-                            + "; Domain=" + host
-                            + "; Path=/; Secure; HttpOnly";
-                    cm.setCookie(url, value);
+            cm.removeAllCookies(value -> {
+                try {
+                    try {
+                        WebStorage.getInstance().deleteAllData();
+                    } catch (Throwable ignored) { }
+                    String stored = prefs(ctx).getString(accountId, null);
+                    if (stored != null) {
+                        JSONObject map = new JSONObject(decrypt(stored));
+                        Iterator<String> keys = map.keys();
+                        while (keys.hasNext()) {
+                            String url = keys.next();
+                            // Only restore URLs in the current narrow
+                            // allowlist; older snapshots may contain
+                            // broader IdP hosts.
+                            boolean allowed = false;
+                            for (String u : SESSION_URLS) {
+                                if (u.equals(url)) { allowed = true; break; }
+                            }
+                            if (!allowed) continue;
+                            String host = android.net.Uri.parse(url).getHost();
+                            for (String pair : map.getString(url).split(";")) {
+                                String cookie = pair.trim();
+                                if (cookie.isEmpty()
+                                        || !cookie.contains("=")) continue;
+                                // HttpOnly restored: session cookies
+                                // must not become readable from
+                                // document.cookie. No Expires: we
+                                // never extend a cookie's lifetime
+                                // beyond what the server set.
+                                String cookieValue = cookie
+                                        + "; Domain=" + host
+                                        + "; Path=/; Secure; HttpOnly";
+                                cm.setCookie(url, cookieValue);
+                            }
+                        }
+                    }
+                    cm.flush();
+                } catch (Exception ignored) { }
+                if (onDone != null) {
+                    new android.os.Handler(android.os.Looper.getMainLooper())
+                            .post(onDone);
                 }
-            }
-            cm.flush();
-        } catch (Exception ignored) { }
+            });
+        } catch (Exception ignored) {
+            if (onDone != null) onDone.run();
+        }
     }
 
     public static void delete(Context ctx, String accountId) {

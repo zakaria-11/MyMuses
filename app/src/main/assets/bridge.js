@@ -16,28 +16,46 @@
   var continueStreak = 0;
   var retryStreak = 0;
   var lastRetryAt = 0;
+  var lastContinueAt = 0;
+  var lastUrl = '';
+  var lastPruneAt = 0;
   var scanTimer = null;
   // Set by the native side while a 2-account discussion runs: the
   // other account's reply is untrusted input, so auto-approve /
   // auto-choice / auto-continue / auto-retry must not act on it.
   var automationPaused = false;
-  window.__musengSetAutomationPaused = function (v) {
+  // S3: the native interface is captured once into this closure.
+  // Page script replacing window.MusengBridge afterwards cannot
+  // redirect bridge traffic, and every __museng* entry point the
+  // native side calls requires the token as first argument, so a
+  // page script that merely knows the function names cannot drive
+  // fill/send/download itself.
+  var nativeBridge = null;
+  function native() {
+    if (!nativeBridge) nativeBridge = window.MusengBridge || null;
+    return nativeBridge;
+  }
+  function tokenOk(t) { return t === TOKEN; }
+  window.__musengSetAutomationPaused = function (t, v) {
+    if (!tokenOk(t)) return 'UNAUTHORIZED';
     automationPaused = !!v;
     return automationPaused ? 'PAUSED' : 'ACTIVE';
   };
 
   function post(type, data) {
     try {
-      if (window.MusengBridge && window.MusengBridge.postMessage) {
-        window.MusengBridge.postMessage(TOKEN, JSON.stringify({ type: type, data: data || {} }));
+      var nb = native();
+      if (nb && nb.postMessage) {
+        nb.postMessage(TOKEN, JSON.stringify({ type: type, data: data || {} }));
       }
     } catch (e) { /* native side gone */ }
   }
 
   function getConfig() {
     try {
-      if (window.MusengBridge && window.MusengBridge.getConfig) {
-        return JSON.parse(window.MusengBridge.getConfig(TOKEN) || '{}');
+      var nb = native();
+      if (nb && nb.getConfig) {
+        return JSON.parse(nb.getConfig(TOKEN) || '{}');
       }
     } catch (e) { /* fall through */ }
     return { autoApprove: false, mode: 'once', guardSensitive: true,
@@ -92,16 +110,18 @@
     return best;
   }
 
+  // S2: only specific approval-card wording counts as context.
+  // Generic words (tool, akses, allow, izin alone, the button's own
+  // label) made contextOk tautological: any button near chat text
+  // mentioning them passed.
   var APPROVAL_CUES = [
-    'izin', 'persetujuan', 'perizinan', 'permission', 'approval', 'approve',
+    'persetujuan', 'perizinan', 'permission request', 'approval request',
     'meminta akses', 'minta akses', 'requesting access', 'wants to access',
-    'ingin mengakses', 'mengakses', 'akses ke', 'access to', 'tool', 'alat',
-    'mengirim pesan', 'send a message', 'send message', 'kirim pesan',
-    'menjalankan', 'run command', 'membuka aplikasi', 'open app',
-    'memerlukan persetujuan', 'needs your approval', 'requires approval',
-    'permintaan izin', 'permission request', 'muse ingin', 'muse wants',
+    'ingin mengakses', 'memerlukan persetujuan', 'needs your approval',
+    'requires approval', 'permintaan izin', 'muse ingin', 'muse wants',
     'ingin menggunakan', 'wants to use', 'tool call', 'panggilan alat',
-    'setujui', 'izinkan', 'allow', 'deny', 'tolak'
+    'meminta izin', 'asking for permission', 'izin diperlukan',
+    'permission required', 'setujui permintaan', 'approve this request'
   ];
 
   var SENSITIVE_CUES = [
@@ -117,7 +137,9 @@
     'eksekusi perintah', 'install aplikasi', 'pasang aplikasi',
     'install app', 'unduh file', 'download file', 'cabut akses',
     'revoke access', 'ubah kata sandi', 'change password',
-    'nonaktifkan akun', 'deactivate', 'tutup akun', 'close account'
+    'nonaktifkan akun', 'deactivate', 'tutup akun', 'close account',
+    'merge', 'git push', 'push ke', 'publish', 'terbitkan', 'posting',
+    'postingan', 'post to', 'upload', 'unggah', 'deploy'
   ];
 
   function containsAny(text, cues) {
@@ -206,19 +228,46 @@
     post(action, { label: item.label, kind: item.kind });
   }
 
+  // Two buttons belong to the same approval card only when their
+  // common ancestor is close (a few levels up, not <main>/<body>)
+  // and small (card-sized text, not the whole page).
+  function sameApprovalCard(a, b) {
+    var ancestors = [];
+    var node = a;
+    for (var i = 0; i < 5 && node; i++) {
+      ancestors.push(node);
+      node = node.parentElement;
+    }
+    node = b;
+    for (var j = 0; j < 5 && node; j++) {
+      var idx = ancestors.indexOf(node);
+      if (idx >= 0) {
+        if (idx + j > 6) return false;
+        var text = normalize(node.innerText || node.textContent || '');
+        return text.length < 2000;
+      }
+      node = node.parentElement;
+    }
+    return false;
+  }
+
   function tryAutoApprove(cfg) {
     if (Date.now() - lastActionAt < 1200) return;
     var items = clickables();
     if (!items.length) return;
 
-    var hasDeny = items.some(function (i) { return i.kind === 'deny'; });
-
     function contextOk(item) {
-      // H2: a label alone is never enough, not even "Allow once".
-      // A real approval card has a Deny/Tolak sibling or approval
-      // wording around the button.
-      if (hasDeny) return true;
+      // Per-card context (M4/S2): a Deny/Tolak button somewhere on
+      // the page is not enough — it must share a container with
+      // this button. Otherwise specific approval wording must be
+      // present in the surrounding text with the button's own
+      // label removed, so the label cannot vouch for itself.
+      for (var d = 0; d < items.length; d++) {
+        if (items[d].kind === 'deny'
+            && sameApprovalCard(item.el, items[d].el)) return true;
+      }
       var ctx = ancestorText(item.el, 7);
+      if (item.label) ctx = ctx.split(item.label).join(' ');
       return !!containsAny(ctx, APPROVAL_CUES);
     }
 
@@ -231,7 +280,8 @@
     function reportBlocked(item, cue) {
       var hash = item.label + '|' + cue;
       if (blockedHashes[hash]) return;
-      blockedHashes[hash] = true;
+      if (Object.keys(blockedHashes).length > 100) blockedHashes = {};
+      blockedHashes[hash] = Date.now();
       post('auto_blocked_sensitive', { label: item.label, cue: cue });
     }
 
@@ -246,7 +296,7 @@
         if (recentlyClicked(item.el, 6000)) continue;
         if (!contextOk(item)) continue;
         var cue = sensitiveHit(item);
-        if (cue) { reportBlocked(item, cue); return; }
+        if (cue) { reportBlocked(item, cue); continue; }
         // Radio/option style choices need a following confirm click;
         // remember that so the next scan can finish the job.
         var role = item.el.getAttribute && item.el.getAttribute('role');
@@ -269,7 +319,7 @@
         if (recentlyClicked(ci.el, 6000)) continue;
         if (!contextOk(ci)) continue;
         var cue2 = sensitiveHit(ci);
-        if (cue2) { reportBlocked(ci, cue2); return; }
+        if (cue2) { reportBlocked(ci, cue2); continue; }
         window.__musengAwaitConfirm = 0;
         doClick(ci, 'auto_approved');
         return;
@@ -283,7 +333,7 @@
       if (recentlyClicked(ri.el, 5000)) continue;
       if (!contextOk(ri)) continue;
       var cue3 = sensitiveHit(ri);
-      if (cue3) { reportBlocked(ri, cue3); return; }
+      if (cue3) { reportBlocked(ri, cue3); continue; }
       doClick(ri, 'auto_review_clicked');
       // The sheet animates in; rescan a few times to catch its buttons.
       scheduleScan(450);
@@ -370,13 +420,9 @@
 
   function composerHasText() {
     try {
-      var els = document.querySelectorAll(
-        'textarea, [contenteditable="true"][role="textbox"], [contenteditable="true"]');
-      for (var i = 0; i < els.length; i++) {
-        if (!isVisible(els[i])) continue;
-        var v = els[i].value != null ? els[i].value : (els[i].innerText || '');
-        if (String(v).trim().length > 0) return true;
-      }
+      var el = findComposer();
+      if (!el) return false;
+      return composerText(el).trim().length > 0;
     } catch (e) { /* ignore */ }
     return false;
   }
@@ -405,6 +451,7 @@
     for (var i = 0; i < nodes.length; i++) {
       var el = nodes[i];
       if (!isVisible(el) || isSelected(el)) continue;
+      if (inChatContent(el)) continue;
       var label = labelOf(el);
       if (label.length < 2 || label.length > 90) continue;
       if (classify(label)) continue;   // approval buttons are not choices
@@ -459,13 +506,20 @@
 
   // ---- Auto-continue / auto-retry ----
   function tryAutoContinueRetry(cfg, working) {
-    if (working) { continueStreak = 0; retryStreak = 0; return; }
+    // Streaks reset on URL change (scanState) or after a long idle
+    // gap — never merely because Muse is working, which used to
+    // reset the cap on every scan and made it meaningless (M5/S2).
+    if (working) return;
+    var nowMs = Date.now();
+    if (lastContinueAt && nowMs - lastContinueAt > 600000) continueStreak = 0;
+    if (lastRetryAt && nowMs - lastRetryAt > 600000) retryStreak = 0;
     if (composerHasText()) return;
     if (Date.now() - lastActionAt < 2000) return;
     var nodes = document.querySelectorAll('button, [role="button"]');
     for (var i = 0; i < nodes.length; i++) {
       var el = nodes[i];
       if (!isVisible(el) || isSelected(el)) continue;
+      if (inChatContent(el)) continue;
       var label = labelOf(el);
       var isContinue = label === 'lanjutkan' || label === 'continue' ||
         label === 'continue generating' || label === 'lanjutkan respons' ||
@@ -478,15 +532,17 @@
         if (scue) {
           var shash = 'cr|' + label + '|' + scue;
           if (!blockedHashes[shash]) {
-            blockedHashes[shash] = true;
+            if (Object.keys(blockedHashes).length > 100) blockedHashes = {};
+            blockedHashes[shash] = Date.now();
             post('auto_blocked_sensitive', { label: label, cue: scue });
           }
-          return;
+          continue;
         }
       }
       if (isContinue && cfg.autoContinue && continueStreak < 5) {
         if (recentlyClicked(el, 10000)) return;
         continueStreak++;
+        lastContinueAt = Date.now();
         doClick({ el: el, label: label, kind: 'continue' }, 'auto_continue');
         return;
       }
@@ -508,8 +564,44 @@
   }
 
 
+  function pruneHashes() {
+    var now = Date.now();
+    if (now - lastPruneAt < 60000) return;
+    lastPruneAt = now;
+    var k;
+    for (k in blockedHashes) {
+      if (now - blockedHashes[k] > 600000) delete blockedHashes[k];
+    }
+    for (k in choiceHashes) {
+      if (now - choiceHashes[k] > 600000) delete choiceHashes[k];
+    }
+    if (Object.keys(blockedHashes).length > 100) blockedHashes = {};
+    if (Object.keys(choiceHashes).length > 100) choiceHashes = {};
+  }
+
+  function hasPendingApproval() {
+    try {
+      var items = clickables();
+      for (var i = 0; i < items.length; i++) {
+        if (items[i].kind !== 'confirm') return true;
+      }
+    } catch (e) { /* ignore */ }
+    return false;
+  }
+
   function scanState(cfg) {
     try {
+      if (location.href !== lastUrl) {
+        // New conversation/page: streaks and one-shot hashes from
+        // the old page must not carry over (M5).
+        lastUrl = location.href;
+        continueStreak = 0;
+        retryStreak = 0;
+        blockedHashes = {};
+        choiceHashes = {};
+        lastStateHash = '';
+      }
+      pruneHashes();
       var bodyText = (document.body && document.body.innerText) || '';
       var lower = bodyText.toLowerCase();
       var hasPassword = !!document.querySelector('input[type="password"]');
@@ -523,10 +615,12 @@
         '[aria-label*="Stop"], [aria-label*="stop"], [aria-label*="Berhenti"], ' +
         '[aria-label*="berhenti"], [data-testid*="stop"]');
       var bot = auth === 'logged_out' ? 'needs_auth' : (working ? 'working' : 'idle');
-      var hash = auth + '|' + bot;
+      var pendingApproval = auth === 'authenticated' && hasPendingApproval();
+      var hash = auth + '|' + bot + '|' + (pendingApproval ? 'card' : '');
       if (hash !== lastStateHash) {
         lastStateHash = hash;
-        post('state', { authState: auth, botState: bot, url: location.href });
+        post('state', { authState: auth, botState: bot, url: location.href,
+                        pendingApproval: pendingApproval });
       }
       if (auth === 'authenticated' && !automationPaused) {
         var before = lastActionAt;
@@ -538,7 +632,8 @@
   }
 
   function scan() {
-    if (document.hidden) return;
+    // H3: background tabs still scan (the loop slows to 6s while
+    // hidden) so automation/status keep working off-screen.
     scanState(getConfig());
   }
 
@@ -546,14 +641,33 @@
     setTimeout(scan, delay || 0);
   }
 
+  // H4: the chat composer is a textarea or contenteditable — never
+  // an input[type=text] (that is a search box). Search-like fields
+  // are excluded; chat-like labels win when several are visible.
   function findComposer() {
     var candidates = document.querySelectorAll(
       'textarea:not([disabled]), [contenteditable="true"][role="textbox"], ' +
-      '[contenteditable="true"], input[type="text"]:not([disabled])');
-    for (var i = candidates.length - 1; i >= 0; i--) {
-      if (isVisible(candidates[i])) return candidates[i];
+      '[contenteditable="true"]');
+    var best = null;
+    var bestScore = -Infinity;
+    for (var i = 0; i < candidates.length; i++) {
+      var el = candidates[i];
+      if (!isVisible(el)) continue;
+      if (inChatContent(el)) continue;
+      var hint = normalize(
+        (el.getAttribute && (el.getAttribute('aria-label') || '')) + ' ' +
+        (el.getAttribute && (el.getAttribute('placeholder') || '')) + ' ' +
+        (el.getAttribute && (el.getAttribute('data-placeholder') || '')));
+      if (containsAny(hint, ['cari', 'search', 'filter', 'find'])) continue;
+      var score = i; // later in DOM usually = the main composer
+      if (containsAny(hint, ['pesan', 'message', 'chat', 'tulis', 'write',
+                             'ask', 'tanya', 'prompt', 'kirim'])) score += 100;
+      if (el.tagName === 'TEXTAREA') score += 10;
+      var r = el.getBoundingClientRect();
+      if (r && r.bottom > window.innerHeight * 0.5) score += 5;
+      if (score > bestScore) { bestScore = score; best = el; }
     }
-    return null;
+    return best;
   }
 
   function composerText(el) {
@@ -585,12 +699,21 @@
       }
   }
 
-  // Fill the chat composer without sending. Returns OK / NOT_FOUND.
-  window.__musengFillComposer = function (msg) {
+  // Fill the chat composer without sending. Returns OK /
+  // NOT_FOUND / COMPOSER_BUSY (a different draft is present and is
+  // never overwritten) / FILL_FAILED (page rejected the value).
+  window.__musengFillComposer = function (t, msg) {
+    if (!tokenOk(t)) return 'UNAUTHORIZED';
     try {
       var el = findComposer();
       if (!el) return 'NOT_FOUND';
-      fillComposerEl(el, msg);
+      var existing = composerText(el).trim();
+      if (existing && existing !== String(msg).trim()) return 'COMPOSER_BUSY';
+      if (!existing) fillComposerEl(el, msg);
+      var after = composerText(el).replace(/\r\n/g, '\n').trim();
+      if (after !== String(msg).replace(/\r\n/g, '\n').trim()) {
+        return 'FILL_FAILED';
+      }
       return 'OK';
     } catch (e) {
       return 'ERR:' + String(e);
@@ -688,14 +811,18 @@
   // 'FILLED_NO_SEND' text is in the composer, nothing was sent
   // 'COMPOSER_BUSY'  user draft already in composer; left untouched
   // 'NOT_FOUND'    no composer on the page
-  window.__musengSendComposer = function (msg) {
+  window.__musengSendComposer = function (t, msg) {
+    if (!tokenOk(t)) return 'UNAUTHORIZED';
     try {
       var el = findComposer();
       if (!el) return 'NOT_FOUND';
       var existing = composerText(el).trim();
       if (existing && existing !== String(msg).trim()) return 'COMPOSER_BUSY';
       if (!existing) fillComposerEl(el, msg);
-      if (!composerText(el).trim()) return 'FILLED_NO_SEND';
+      if (composerText(el).replace(/\r\n/g, '\n').trim()
+          !== String(msg).replace(/\r\n/g, '\n').trim()) {
+        return 'FILLED_NO_SEND';
+      }
       return clickSendEl(el);
     } catch (e) {
       return 'ERR:' + String(e);
@@ -708,7 +835,8 @@
   // When expected text is given (discussion turns), the composer
   // must still contain exactly that text; if the user typed over it
   // or the page changed it, nothing is sent ('COMPOSER_CHANGED').
-  window.__musengClickSend = function (expected) {
+  window.__musengClickSend = function (t, expected) {
+    if (!tokenOk(t)) return 'UNAUTHORIZED';
     try {
       var el = findComposer();
       if (!el) return 'NOT_FOUND';
@@ -727,7 +855,8 @@
   // Clear the composer only if it still holds exactly the expected
   // (unsent discussion) prompt. Returns 'CLEARED' / 'CHANGED' /
   // 'NOT_FOUND'. A user draft typed over it is never erased.
-  window.__musengClearComposerIf = function (expected) {
+  window.__musengClearComposerIf = function (t, expected) {
+    if (!tokenOk(t)) return 'UNAUTHORIZED';
     try {
       var el = findComposer();
       if (!el) return 'NOT_FOUND';
@@ -786,7 +915,8 @@
   }
 
   // Last assistant message text ('' when none is readable yet).
-  window.__musengLastReply = function () {
+  window.__musengLastReply = function (t) {
+    if (!tokenOk(t)) return '';
     try {
       var nodes = document.querySelectorAll(
         '[data-message-author-role="assistant"]');
@@ -810,7 +940,12 @@
   };
 
   // One-call probe for the native discussion engine.
-  window.__musengProbe = function () {
+  window.__musengProbe = function (t) {
+    if (!tokenOk(t)) {
+      return JSON.stringify({ composer: false, composerEmpty: false,
+        working: false, needsAuth: false, pendingApproval: false,
+        lastReply: '' });
+    }
     try {
       var el = findComposer();
       return JSON.stringify({
@@ -818,15 +953,18 @@
         composerEmpty: el ? !composerText(el).trim() : false,
         working: isWorkingNow(),
         needsAuth: needsAuthNow(),
-        lastReply: window.__musengLastReply()
+        pendingApproval: hasPendingApproval(),
+        lastReply: window.__musengLastReply(t)
       });
     } catch (e) {
       return JSON.stringify({ composer: false, composerEmpty: false,
-        working: false, needsAuth: false, lastReply: '' });
+        working: false, needsAuth: false, pendingApproval: false,
+        lastReply: '' });
     }
   };
 
-  window.__musengExtractTranscript = function () {
+  window.__musengExtractTranscript = function (t) {
+    if (!tokenOk(t)) return '';
     try {
       var selectors = ['[data-message-author-role]', 'article', '.markdown'];
       for (var s = 0; s < selectors.length; s++) {
@@ -852,7 +990,8 @@
   };
 
   // Download a blob: URL through the native side (chunked base64).
-  window.__musengDownloadBlob = function (url, filename, mime) {
+  window.__musengDownloadBlob = function (t, url, filename, mime) {
+    if (!tokenOk(t)) return 'UNAUTHORIZED';
     try {
       fetch(url).then(function (resp) { return resp.blob(); }).then(function (blob) {
         if (blob.size > 25 * 1024 * 1024) {
@@ -883,7 +1022,8 @@
     try {
       var observer = new MutationObserver(function () {
         if (scanTimer) return;
-        scanTimer = setTimeout(function () { scanTimer = null; scan(); }, 350);
+        scanTimer = setTimeout(function () { scanTimer = null; scan(); },
+          document.hidden ? 6000 : 350);
       });
       if (document.body) {
         observer.observe(document.body, { childList: true, subtree: true });
@@ -908,5 +1048,8 @@
   // Exposed for automated tests only.
   window.__musengTest = { normalize: normalize, classify: classify,
                           classifyChoice: classifyChoice, pickChoice: pickChoice,
-                          classifySendLabel: classifySendLabel };
+                          classifySendLabel: classifySendLabel,
+                          findComposer: findComposer,
+                          hasPendingApproval: hasPendingApproval,
+                          sameApprovalCard: sameApprovalCard };
 })();

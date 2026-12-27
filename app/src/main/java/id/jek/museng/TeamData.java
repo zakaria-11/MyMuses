@@ -106,12 +106,17 @@ public final class TeamData {
         return out;
     }
 
+    static String cap(String v, int max) {
+        if (v == null) return "";
+        return v.length() > max ? v.substring(0, max) : v;
+    }
+
     public void addMessage(String roomId, String author, String text) {
         Message m = new Message();
         m.id = UUID.randomUUID().toString();
         m.roomId = roomId;
-        m.author = author;
-        m.text = text;
+        m.author = cap(author, 80);
+        m.text = cap(text, 8000);
         m.ts = System.currentTimeMillis();
         messages.add(m);
         // Keep the local log bounded.
@@ -120,97 +125,129 @@ public final class TeamData {
     }
 
     private void load() {
+        // Every list: one broken JSON item is skipped, the rest load
+        // (M17); counts and text lengths are capped (S8/M18).
         try {
             JSONArray arr = new JSONArray(prefs.getString("rooms", "[]"));
-            for (int i = 0; i < arr.length(); i++) {
-                JSONObject o = arr.getJSONObject(i);
-                Room r = new Room();
-                r.id = o.optString("id", UUID.randomUUID().toString());
-                r.name = o.optString("name", "Ruangan");
-                r.division = o.optString("division", "");
-                JSONArray members = o.optJSONArray("members");
-                if (members != null) {
-                    for (int j = 0; j < members.length(); j++) {
-                        r.memberIds.add(members.optString(j));
+            for (int i = 0; i < arr.length() && rooms.size() < 50; i++) {
+                try {
+                    JSONObject o = arr.optJSONObject(i);
+                    if (o == null) continue;
+                    Room r = new Room();
+                    r.id = cap(o.optString("id", UUID.randomUUID().toString()), 80);
+                    r.name = cap(o.optString("name", "Ruangan"), 80);
+                    r.division = cap(o.optString("division", ""), 80);
+                    JSONArray members = o.optJSONArray("members");
+                    if (members != null) {
+                        for (int j = 0; j < members.length()
+                                && r.memberIds.size() < 50; j++) {
+                            String id = cap(members.optString(j), 80);
+                            if (!id.isEmpty()) r.memberIds.add(id);
+                        }
                     }
-                }
-                rooms.add(r);
+                    rooms.add(r);
+                } catch (Exception ignored) { }
             }
         } catch (Exception ignored) { }
         try {
             JSONArray arr = new JSONArray(prefs.getString("messages", "[]"));
-            for (int i = 0; i < arr.length(); i++) {
-                JSONObject o = arr.getJSONObject(i);
-                Message m = new Message();
-                m.id = o.optString("id", UUID.randomUUID().toString());
-                m.roomId = o.optString("roomId", "main");
-                m.author = o.optString("author", "Saya");
-                m.text = o.optString("text", "");
-                m.ts = o.optLong("ts", 0);
-                messages.add(m);
+            for (int i = 0; i < arr.length() && messages.size() < 500; i++) {
+                try {
+                    JSONObject o = arr.optJSONObject(i);
+                    if (o == null) continue;
+                    Message m = new Message();
+                    m.id = cap(o.optString("id", UUID.randomUUID().toString()), 80);
+                    m.roomId = cap(o.optString("roomId", "main"), 80);
+                    m.author = cap(o.optString("author", "Saya"), 80);
+                    m.text = cap(o.optString("text", ""), 8000);
+                    m.ts = o.optLong("ts", 0);
+                    messages.add(m);
+                } catch (Exception ignored) { }
             }
         } catch (Exception ignored) { }
         try {
             JSONArray arr = new JSONArray(prefs.getString("polls", "[]"));
-            for (int i = 0; i < arr.length(); i++) {
-                JSONObject o = arr.getJSONObject(i);
-                Poll p = new Poll();
-                p.id = o.optString("id", UUID.randomUUID().toString());
-                p.roomId = o.optString("roomId", "main");
-                p.question = o.optString("question", "");
-                p.ts = o.optLong("ts", 0);
-                JSONArray opts = o.optJSONArray("options");
-                if (opts != null) {
-                    for (int j = 0; j < opts.length(); j++) p.options.add(opts.optString(j));
-                }
-                JSONObject votes = o.optJSONObject("votes");
-                if (votes != null) {
-                    java.util.Iterator<String> keys = votes.keys();
-                    while (keys.hasNext()) {
-                        String k = keys.next();
-                        p.votes.put(k, votes.optInt(k, 0));
+            for (int i = 0; i < arr.length() && polls.size() < 100; i++) {
+                try {
+                    JSONObject o = arr.optJSONObject(i);
+                    if (o == null) continue;
+                    Poll poll = new Poll();
+                    poll.id = cap(o.optString("id", UUID.randomUUID().toString()), 80);
+                    poll.roomId = cap(o.optString("roomId", "main"), 80);
+                    poll.question = cap(o.optString("question", ""), 500);
+                    poll.ts = o.optLong("ts", 0);
+                    JSONArray opts = o.optJSONArray("options");
+                    if (opts != null) {
+                        for (int j = 0; j < opts.length()
+                                && poll.options.size() < 20; j++) {
+                            poll.options.add(cap(opts.optString(j), 200));
+                        }
                     }
-                }
-                polls.add(p);
+                    JSONObject votes = o.optJSONObject("votes");
+                    if (votes != null) {
+                        java.util.Iterator<String> keys = votes.keys();
+                        while (keys.hasNext() && poll.votes.size() < 100) {
+                            String k = keys.next();
+                            int idx = votes.optInt(k, 0);
+                            if (idx >= 0 && idx < Math.max(1, poll.options.size())) {
+                                poll.votes.put(cap(k, 80), idx);
+                            }
+                        }
+                    }
+                    polls.add(poll);
+                } catch (Exception ignored) { }
             }
         } catch (Exception ignored) { }
         try {
             JSONArray arr = new JSONArray(prefs.getString("approvals", "[]"));
-            for (int i = 0; i < arr.length(); i++) {
-                JSONObject o = arr.getJSONObject(i);
-                Approval a = new Approval();
-                a.id = o.optString("id", UUID.randomUUID().toString());
-                a.title = o.optString("title", "");
-                a.detail = o.optString("detail", "");
-                a.accountId = o.optString("accountId", "");
-                a.status = o.optString("status", "menunggu");
-                a.ts = o.optLong("ts", 0);
-                approvals.add(a);
+            for (int i = 0; i < arr.length() && approvals.size() < 200; i++) {
+                try {
+                    JSONObject o = arr.optJSONObject(i);
+                    if (o == null) continue;
+                    Approval a = new Approval();
+                    a.id = cap(o.optString("id", UUID.randomUUID().toString()), 80);
+                    a.title = cap(o.optString("title", ""), 300);
+                    a.detail = cap(o.optString("detail", ""), 2000);
+                    a.accountId = cap(o.optString("accountId", ""), 80);
+                    String st = o.optString("status", "menunggu");
+                    a.status = ("disetujui".equals(st) || "ditolak".equals(st))
+                            ? st : "menunggu";
+                    a.ts = o.optLong("ts", 0);
+                    approvals.add(a);
+                } catch (Exception ignored) { }
             }
         } catch (Exception ignored) { }
         try {
             JSONArray arr = new JSONArray(prefs.getString("stock", "[]"));
-            for (int i = 0; i < arr.length(); i++) {
-                JSONObject o = arr.getJSONObject(i);
-                Stock s = new Stock();
-                s.id = o.optString("id", UUID.randomUUID().toString());
-                s.title = o.optString("title", "");
-                s.status = o.optString("status", "menunggu");
-                s.accountId = o.optString("accountId", "");
-                s.ts = o.optLong("ts", 0);
-                stock.add(s);
+            for (int i = 0; i < arr.length() && stock.size() < 500; i++) {
+                try {
+                    JSONObject o = arr.optJSONObject(i);
+                    if (o == null) continue;
+                    Stock st = new Stock();
+                    st.id = cap(o.optString("id", UUID.randomUUID().toString()), 80);
+                    st.title = cap(o.optString("title", ""), 300);
+                    String status = o.optString("status", "menunggu");
+                    st.status = ("acc".equals(status) || "tayang".equals(status))
+                            ? status : "menunggu";
+                    st.accountId = cap(o.optString("accountId", ""), 80);
+                    st.ts = o.optLong("ts", 0);
+                    stock.add(st);
+                } catch (Exception ignored) { }
             }
         } catch (Exception ignored) { }
         try {
             JSONArray arr = new JSONArray(prefs.getString("skills", "[]"));
-            for (int i = 0; i < arr.length(); i++) {
-                JSONObject o = arr.getJSONObject(i);
-                Skill s = new Skill();
-                s.id = o.optString("id", UUID.randomUUID().toString());
-                s.title = o.optString("title", "");
-                s.body = o.optString("body", "");
-                s.category = o.optString("category", "");
-                skills.add(s);
+            for (int i = 0; i < arr.length() && skills.size() < 200; i++) {
+                try {
+                    JSONObject o = arr.optJSONObject(i);
+                    if (o == null) continue;
+                    Skill sk = new Skill();
+                    sk.id = cap(o.optString("id", UUID.randomUUID().toString()), 80);
+                    sk.title = cap(o.optString("title", ""), 200);
+                    sk.body = cap(o.optString("body", ""), 8000);
+                    sk.category = cap(o.optString("category", ""), 80);
+                    skills.add(sk);
+                } catch (Exception ignored) { }
             }
         } catch (Exception ignored) { }
     }
@@ -227,12 +264,64 @@ public final class TeamData {
     }
 
     public void importJson(String json) throws Exception {
+        importJson(json, null);
+    }
+
+    /** Import team data, remapping backup account ids to local ids
+     *  (M7): room members and approval/stock owners that cannot be
+     *  mapped are dropped instead of pointing at dead ids. Arrays
+     *  are capped and broken items skipped before anything is
+     *  written (S8/M17). */
+    public void importJson(String json, Map<String, String> idMap)
+            throws Exception {
         JSONObject root = new JSONObject(json);
+        Map<String, Integer> caps = new HashMap<>();
+        caps.put("rooms", 50);
+        caps.put("messages", 500);
+        caps.put("polls", 100);
+        caps.put("approvals", 200);
+        caps.put("stock", 500);
+        caps.put("skills", 200);
         SharedPreferences.Editor e = prefs.edit();
-        String[] keys = {"rooms", "messages", "polls", "approvals", "stock", "skills"};
-        for (String key : keys) {
-            JSONArray arr = root.optJSONArray(key);
-            if (arr != null) e.putString(key, arr.toString());
+        for (Map.Entry<String, Integer> entry : caps.entrySet()) {
+            JSONArray arr = root.optJSONArray(entry.getKey());
+            if (arr == null) continue;
+            JSONArray clean = new JSONArray();
+            for (int i = 0; i < arr.length()
+                    && clean.length() < entry.getValue(); i++) {
+                JSONObject o = arr.optJSONObject(i);
+                if (o == null) continue;
+                JSONObject copy = new JSONObject(o.toString());
+                // Truncate oversized string fields generically.
+                java.util.Iterator<String> keys = copy.keys();
+                while (keys.hasNext()) {
+                    String k = keys.next();
+                    Object v = copy.opt(k);
+                    if (v instanceof String
+                            && ((String) v).length() > 8000) {
+                        copy.put(k, ((String) v).substring(0, 8000));
+                    }
+                }
+                if (idMap != null && "rooms".equals(entry.getKey())) {
+                    JSONArray members = copy.optJSONArray("members");
+                    JSONArray mapped = new JSONArray();
+                    if (members != null) {
+                        for (int j = 0; j < members.length()
+                                && mapped.length() < 50; j++) {
+                            String local = idMap.get(members.optString(j));
+                            if (local != null) mapped.put(local);
+                        }
+                    }
+                    copy.put("members", mapped);
+                }
+                if (idMap != null && ("approvals".equals(entry.getKey())
+                        || "stock".equals(entry.getKey()))) {
+                    String local = idMap.get(copy.optString("accountId", ""));
+                    copy.put("accountId", local == null ? "" : local);
+                }
+                clean.put(copy);
+            }
+            e.putString(entry.getKey(), clean.toString());
         }
         e.apply();
         rooms.clear(); messages.clear(); polls.clear();

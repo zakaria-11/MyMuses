@@ -14,7 +14,9 @@ import javax.crypto.SecretKeyFactory;
 import javax.crypto.spec.PBEKeySpec;
 import java.security.SecureRandom;
 import java.util.ArrayList;
+import java.util.HashMap;
 import java.util.List;
+import java.util.Map;
 import java.util.UUID;
 
 /** Local persistence: account list, quick prompts, settings.
@@ -77,28 +79,64 @@ public final class Store {
 
         static Account fromJson(JSONObject o) {
             Account a = new Account();
-            a.id = o.optString("id", UUID.randomUUID().toString().replace("-", ""));
-            a.name = o.optString("name", "Akun");
-            a.note = o.optString("note", "");
+            a.id = cap(o.optString("id",
+                    UUID.randomUUID().toString().replace("-", "")), 80);
+            if (a.id.isEmpty()) {
+                a.id = UUID.randomUUID().toString().replace("-", "");
+            }
+            a.name = cap(o.optString("name", "Akun"), 80);
+            a.note = cap(o.optString("note", ""), 200);
             a.color = o.optInt("color", 0xFF0F766E);
             a.pinned = o.optBoolean("pinned", false);
             a.desktopUa = o.optBoolean("desktopUa", false);
             a.autoApprove = o.optBoolean("autoApprove", false);
-            a.autoApproveMode = o.optString("autoApproveMode", "once");
-            a.autoChoiceMode = o.optString("autoChoiceMode", "off");
+            a.autoApproveMode = "always".equals(o.optString("autoApproveMode", "once"))
+                    ? "always" : "once";
+            String choice = o.optString("autoChoiceMode", "off");
+            a.autoChoiceMode = ("safe".equals(choice)
+                    || "aggressive".equals(choice)) ? choice : "off";
             a.autoContinue = o.optBoolean("autoContinue", false);
             a.autoRetry = o.optBoolean("autoRetry", false);
             a.guardSensitive = o.optBoolean("guardSensitive", true);
             a.keepAwake = o.optBoolean("keepAwake", false);
             a.proxyEnabled = o.optBoolean("proxyEnabled", false);
-            a.proxyScheme = o.optString("proxyScheme", "http");
-            a.proxyHost = o.optString("proxyHost", "");
-            a.proxyPort = o.optInt("proxyPort", 0);
+            a.proxyScheme = "socks5".equals(o.optString("proxyScheme", "http"))
+                    ? "socks5" : "http";
+            a.proxyHost = cap(o.optString("proxyHost", ""), 253);
+            a.proxyPort = clamp(o.optInt("proxyPort", 0), 0, 65535);
             a.createdAt = o.optLong("createdAt", System.currentTimeMillis());
             a.lastActiveAt = o.optLong("lastActiveAt", 0);
-            a.authState = o.optString("authState", "unknown");
+            String auth = o.optString("authState", "unknown");
+            a.authState = ("authenticated".equals(auth)
+                    || "logged_out".equals(auth)) ? auth : "unknown";
             return a;
         }
+    }
+
+    static String cap(String v, int max) {
+        if (v == null) return "";
+        return v.length() > max ? v.substring(0, max) : v;
+    }
+
+    static int clamp(int v, int min, int max) {
+        return Math.max(min, Math.min(max, v));
+    }
+
+    /** Hostname / IPv4 / IPv6 literal only: no scheme, path, userinfo,
+     *  whitespace or port smuggled into the proxy host field (H7). */
+    public static boolean isValidProxyHost(String host) {
+        if (host == null) return false;
+        String h = host.trim();
+        if (h.isEmpty() || h.length() > 253) return false;
+        if (h.contains("://") || h.contains("/") || h.contains("@")
+                || h.contains(" ") || h.contains("\t")) return false;
+        if (h.startsWith("[") && h.endsWith("]")) {
+            return h.substring(1, h.length() - 1)
+                    .matches("[0-9a-fA-F:]+");
+        }
+        if (h.contains(":")) return false;
+        return h.matches("[A-Za-z0-9]([A-Za-z0-9-]*[A-Za-z0-9])?"
+                + "(\\.[A-Za-z0-9]([A-Za-z0-9-]*[A-Za-z0-9])?)*");
     }
 
     public static final class Prompt {
@@ -114,9 +152,9 @@ public final class Store {
 
         static Prompt fromJson(JSONObject o) {
             Prompt p = new Prompt();
-            p.id = o.optString("id", UUID.randomUUID().toString());
-            p.title = o.optString("title", "Prompt");
-            p.body = o.optString("body", "");
+            p.id = cap(o.optString("id", UUID.randomUUID().toString()), 80);
+            p.title = cap(o.optString("title", "Prompt"), 120);
+            p.body = cap(o.optString("body", ""), 8000);
             return p;
         }
     }
@@ -130,25 +168,43 @@ public final class Store {
         load();
     }
 
+    /** Re-read accounts/prompts from prefs. MainActivity calls this
+     *  on resume and the bubble before saving, so the two processes'
+     *  views (same process, two Store instances) cannot desync and
+     *  silently overwrite each other's toggles (H2). */
+    public void reload() {
+        load();
+    }
+
     private void load() {
         accounts.clear();
         prompts.clear();
         try {
             JSONArray arr = new JSONArray(prefs.getString("accounts", "[]"));
-            for (int i = 0; i < arr.length(); i++) {
-                JSONObject o = arr.getJSONObject(i);
-                Account a = Account.fromJson(o);
-                if (!o.has("autoApprove")) {
-                    a.autoApprove = prefs.getBoolean("autoApprove", false);
-                    a.autoApproveMode = prefs.getString("autoApproveMode", "once");
-                    a.guardSensitive = prefs.getBoolean("guardSensitive", true);
-                }
-                accounts.add(a);
+            for (int i = 0; i < arr.length() && accounts.size() < 50; i++) {
+                // Skip one broken item, keep the rest (M17).
+                try {
+                    JSONObject o = arr.optJSONObject(i);
+                    if (o == null) continue;
+                    Account a = Account.fromJson(o);
+                    if (byId(a.id) != null) continue;
+                    if (!o.has("autoApprove")) {
+                        a.autoApprove = prefs.getBoolean("autoApprove", false);
+                        a.autoApproveMode = prefs.getString("autoApproveMode", "once");
+                        a.guardSensitive = prefs.getBoolean("guardSensitive", true);
+                    }
+                    accounts.add(a);
+                } catch (Exception ignored) { }
             }
         } catch (Exception ignored) { }
         try {
             JSONArray arr = new JSONArray(prefs.getString("prompts", "[]"));
-            for (int i = 0; i < arr.length(); i++) prompts.add(Prompt.fromJson(arr.getJSONObject(i)));
+            for (int i = 0; i < arr.length() && prompts.size() < 200; i++) {
+                try {
+                    JSONObject o = arr.optJSONObject(i);
+                    if (o != null) prompts.add(Prompt.fromJson(o));
+                } catch (Exception ignored) { }
+            }
         } catch (Exception ignored) { }
         if (prompts.isEmpty() && !prefs.getBoolean("promptsSeeded", false)) {
             seedPrompts();
@@ -232,7 +288,7 @@ public final class Store {
 
     public int counter(String key) { return prefs.getInt(key, 0); }
     public int bumpCounter(String key) {
-        int n = counter(key) + 1;
+        int n = Math.min(999_999, counter(key) + 1);
         prefs.edit().putInt(key, n).apply();
         return n;
     }
@@ -276,8 +332,10 @@ public final class Store {
     public String externalLinkMode() { return prefs.getString("externalLinkMode", "browser"); }
     public void setExternalLinkMode(String v) { prefs.edit().putString("externalLinkMode", v).apply(); }
 
-    public int maxWarmTabs() { return prefs.getInt("maxWarmTabs", 3); }
-    public void setMaxWarmTabs(int v) { prefs.edit().putInt("maxWarmTabs", v).apply(); }
+    public int maxWarmTabs() { return clamp(prefs.getInt("maxWarmTabs", 3), 1, 5); }
+    public void setMaxWarmTabs(int v) {
+        prefs.edit().putInt("maxWarmTabs", clamp(v, 1, 5)).apply();
+    }
 
     public boolean notifyDone() { return prefs.getBoolean("notifyDone", true); }
     public void setNotifyDone(boolean v) { prefs.edit().putBoolean("notifyDone", v).apply(); }
@@ -290,7 +348,10 @@ public final class Store {
     public void setSecureScreen(boolean v) { prefs.edit().putBoolean("secureScreen", v).apply(); }
 
     public String lastAccountId() { return prefs.getString("lastAccountId", null); }
-    public void setLastAccountId(String id) { prefs.edit().putString("lastAccountId", id).apply(); }
+    public void setLastAccountId(String id) {
+        if (id == null) prefs.edit().remove("lastAccountId").apply();
+        else prefs.edit().putString("lastAccountId", id).apply();
+    }
 
     // ---- PIN unlock validity shared with the floating bubble (M2) ----
     // MainActivity refreshes this; the bubble panel honours the same
@@ -314,14 +375,22 @@ public final class Store {
 
     // ---- Theme & wallpaper ----
     public int themePreset() {
-        if (prefs.contains("themePreset")) return prefs.getInt("themePreset", 0);
+        if (prefs.contains("themePreset")) {
+            return clamp(prefs.getInt("themePreset", 0), 0, 4);
+        }
         return "light".equals(themeMode()) ? 4 : 0;
     }
-    public void setThemePreset(int v) { prefs.edit().putInt("themePreset", v).apply(); }
+    public void setThemePreset(int v) {
+        prefs.edit().putInt("themePreset", clamp(v, 0, 4)).apply();
+    }
 
     /** UI opacity over the wallpaper, 40-100 (%). */
-    public int wallpaperAlpha() { return prefs.getInt("wallpaperAlpha", 92); }
-    public void setWallpaperAlpha(int v) { prefs.edit().putInt("wallpaperAlpha", v).apply(); }
+    public int wallpaperAlpha() {
+        return clamp(prefs.getInt("wallpaperAlpha", 92), 40, 100);
+    }
+    public void setWallpaperAlpha(int v) {
+        prefs.edit().putInt("wallpaperAlpha", clamp(v, 40, 100)).apply();
+    }
 
     public boolean wallpaperBlur() { return prefs.getBoolean("wallpaperBlur", true); }
     public void setWallpaperBlur(boolean v) { prefs.edit().putBoolean("wallpaperBlur", v).apply(); }
@@ -332,10 +401,12 @@ public final class Store {
     public String globalProxyHost() { return prefs.getString("globalProxyHost", ""); }
     public int globalProxyPort() { return prefs.getInt("globalProxyPort", 0); }
     public void setGlobalProxy(boolean enabled, String scheme, String host, int port) {
-        prefs.edit().putBoolean("globalProxyEnabled", enabled)
-                .putString("globalProxyScheme", scheme)
-                .putString("globalProxyHost", host)
-                .putInt("globalProxyPort", port).apply();
+        prefs.edit().putBoolean("globalProxyEnabled",
+                        enabled && isValidProxyHost(host) && port > 0)
+                .putString("globalProxyScheme",
+                        "socks5".equals(scheme) ? "socks5" : "http")
+                .putString("globalProxyHost", cap(host == null ? "" : host.trim(), 253))
+                .putInt("globalProxyPort", clamp(port, 0, 65535)).apply();
     }
 
     // ---- Runtime status shared with the floating bubble ----
@@ -346,15 +417,46 @@ public final class Store {
         return prefs.getString("runtime_" + accountId, "idle");
     }
 
+    /** Remove every per-account pref key (runtime status, open
+     *  stats) when the account is deleted (M15). */
+    public void clearAccountKeys(String accountId) {
+        if (accountId == null) return;
+        SharedPreferences.Editor ed = prefs.edit()
+                .remove("runtime_" + accountId)
+                .remove("opens_total_" + accountId);
+        for (String key : prefs.getAll().keySet()) {
+            if (key.startsWith("opens_" + accountId + "_")) ed.remove(key);
+        }
+        if (accountId.equals(lastAccountId())) ed.remove("lastAccountId");
+        if (accountId.equals(liveCookieOwnerId())) {
+            ed.remove("liveCookieOwnerId");
+        }
+        ed.apply();
+    }
+
     // ---- Open statistics (per account, per day) ----
     public void recordOpen(String accountId) {
-        String day = new java.text.SimpleDateFormat("yyyyMMdd", java.util.Locale.US)
-                .format(new java.util.Date());
+        java.text.SimpleDateFormat fmt =
+                new java.text.SimpleDateFormat("yyyyMMdd", java.util.Locale.US);
+        String day = fmt.format(new java.util.Date());
         String key = "opens_" + accountId + "_" + day;
-        prefs.edit().putInt(key, prefs.getInt(key, 0) + 1)
-                .putInt("opens_total_" + accountId,
-                        prefs.getInt("opens_total_" + accountId, 0) + 1)
-                .apply();
+        SharedPreferences.Editor ed = prefs.edit()
+                .putInt(key, Math.min(999_999, prefs.getInt(key, 0) + 1))
+                .putInt("opens_total_" + accountId, Math.min(999_999,
+                        prefs.getInt("opens_total_" + accountId, 0) + 1));
+        // Prune opens_* day keys older than 30 days (M18) so the
+        // prefs file does not grow one key per account per day forever.
+        java.util.Calendar cal = java.util.Calendar.getInstance();
+        cal.add(java.util.Calendar.DAY_OF_YEAR, -30);
+        String cutoff = fmt.format(cal.getTime());
+        for (String k : prefs.getAll().keySet()) {
+            if (!k.startsWith("opens_") || k.startsWith("opens_total_")) continue;
+            String suffix = k.substring(k.lastIndexOf('_') + 1);
+            if (suffix.length() == 8 && suffix.compareTo(cutoff) < 0) {
+                ed.remove(k);
+            }
+        }
+        ed.apply();
     }
     public int totalOpens(String accountId) {
         return prefs.getInt("opens_total_" + accountId, 0);
@@ -379,21 +481,26 @@ public final class Store {
 
     public boolean hasPin() { return prefs.contains("pinHash"); }
 
-    public void setPin(String pin) {
+    /** Returns false (and stores nothing) if hashing failed: an
+     *  empty hash must never be persisted as a PIN. */
+    public boolean setPin(String pin) {
         if (pin == null || pin.isEmpty()) {
             prefs.edit().remove("pinHash").remove("pinSalt")
                     .remove("pinKdf").remove("pinFailCount")
                     .remove("pinLockUntil").apply();
-            return;
+            return true;
         }
         byte[] salt = new byte[16];
         new SecureRandom().nextBytes(salt);
+        String hash = hashPinPbkdf2(pin, salt);
+        if (hash == null || hash.isEmpty()) return false;
         prefs.edit()
                 .putString("pinSalt", bytesToHex(salt))
-                .putString("pinHash", hashPinPbkdf2(pin, salt))
+                .putString("pinHash", hash)
                 .putInt("pinKdf", 2)
                 .remove("pinFailCount").remove("pinLockUntil")
                 .apply();
+        return true;
     }
 
     /** Milliseconds until PIN entry is allowed again (0 = allowed). */
@@ -406,7 +513,9 @@ public final class Store {
         if (pinLockRemainingMs() > 0) return false;
         String saltHex = prefs.getString("pinSalt", "");
         String expected = prefs.getString("pinHash", "");
-        if (expected.isEmpty()) return false; // fail closed (was fail-open)
+        if (expected.isEmpty() || saltHex.isEmpty()) {
+            return false; // fail closed (was fail-open)
+        }
         byte[] salt;
         try {
             salt = hexToBytes(saltHex);
@@ -491,6 +600,9 @@ public final class Store {
         JSONArray acc = new JSONArray();
         for (Account a : accounts) {
             JSONObject o = new JSONObject();
+            // id lets team memberIds/approval owners be remapped on
+            // import (M7); it is not a credential.
+            o.put("id", a.id);
             o.put("name", a.name);
             o.put("note", a.note);
             o.put("color", a.color);
@@ -534,12 +646,25 @@ public final class Store {
         return root.toString(2);
     }
 
-    /** Returns number of accounts imported. Existing names are skipped.
-     *  When includeSecuritySettings is false (the safe import, M1),
-     *  proxy/automation fields from the file are ignored: imported
-     *  accounts start with automation off, guard on, no proxy, and
-     *  global defaults/proxy are left untouched. */
-    public int importBackupJson(String json, boolean includeSecuritySettings)
+    public static final class ImportResult {
+        public int accountsAdded;
+        public int accountsSkipped;
+        public int promptsAdded;
+        public int promptsSkipped;
+        /** Backup account id -> local account id, for team remap. */
+        public final Map<String, String> idMap = new HashMap<>();
+    }
+
+    /** Imports a backup. Existing names are skipped (and counted, so
+     *  partial imports are reported honestly). When
+     *  includeSecuritySettings is false (the safe import), proxy /
+     *  automation / external-link fields from the file are ignored:
+     *  imported accounts start with automation off, guard on, no
+     *  proxy, and global defaults/proxy/link mode are left untouched.
+     *  All values are clamped/capped (S8): a hostile or corrupt file
+     *  cannot create unbounded accounts/prompts or absurd settings. */
+    public ImportResult importBackupJson(String json,
+                                         boolean includeSecuritySettings)
             throws Exception {
         JSONObject root = new JSONObject(json);
         String app = root.optString("app", "");
@@ -550,32 +675,55 @@ public final class Store {
         if (root.optInt("version", 0) > 3) {
             throw new IllegalArgumentException("versi backup terlalu baru");
         }
-        int added = 0;
+        ImportResult result = new ImportResult();
         JSONArray acc = root.optJSONArray("accounts");
         if (acc != null) {
             for (int i = 0; i < acc.length(); i++) {
-                JSONObject o = acc.getJSONObject(i);
-                String name = o.optString("name", "").trim();
-                if (name.isEmpty()) continue;
-                boolean exists = false;
-                for (Account a : accounts) if (a.name.equalsIgnoreCase(name)) { exists = true; break; }
-                if (exists) continue;
-                Account a = addAccount(name, o.optString("note", ""),
+                JSONObject o = acc.optJSONObject(i);
+                if (o == null) { result.accountsSkipped++; continue; }
+                String name = cap(o.optString("name", "").trim(), 80);
+                if (name.isEmpty()) { result.accountsSkipped++; continue; }
+                String oldId = cap(o.optString("id", ""), 80);
+                Account existing = null;
+                for (Account a : accounts) {
+                    if (a.name.equalsIgnoreCase(name)) { existing = a; break; }
+                }
+                if (existing != null) {
+                    if (!oldId.isEmpty()) result.idMap.put(oldId, existing.id);
+                    result.accountsSkipped++;
+                    continue;
+                }
+                if (accounts.size() >= 50) {
+                    result.accountsSkipped++;
+                    continue;
+                }
+                Account a = addAccount(name,
+                        cap(o.optString("note", ""), 200),
                         o.optInt("color", 0xFF0F766E));
+                if (!oldId.isEmpty()) result.idMap.put(oldId, a.id);
                 a.pinned = o.optBoolean("pinned", false);
                 a.desktopUa = o.optBoolean("desktopUa", false);
                 if (includeSecuritySettings && o.has("autoApprove")) {
                     a.autoApprove = o.optBoolean("autoApprove", false);
-                    a.autoApproveMode = o.optString("autoApproveMode", "once");
-                    a.autoChoiceMode = o.optString("autoChoiceMode", "off");
+                    a.autoApproveMode = "always".equals(
+                            o.optString("autoApproveMode", "once"))
+                            ? "always" : "once";
+                    String choice = o.optString("autoChoiceMode", "off");
+                    a.autoChoiceMode = ("safe".equals(choice)
+                            || "aggressive".equals(choice)) ? choice : "off";
                     a.autoContinue = o.optBoolean("autoContinue", false);
                     a.autoRetry = o.optBoolean("autoRetry", false);
                     a.guardSensitive = o.optBoolean("guardSensitive", true);
                     a.keepAwake = o.optBoolean("keepAwake", false);
-                    a.proxyEnabled = o.optBoolean("proxyEnabled", false);
-                    a.proxyScheme = o.optString("proxyScheme", "http");
-                    a.proxyHost = o.optString("proxyHost", "");
-                    a.proxyPort = o.optInt("proxyPort", 0);
+                    String host = cap(o.optString("proxyHost", "").trim(), 253);
+                    int port = clamp(o.optInt("proxyPort", 0), 0, 65535);
+                    a.proxyEnabled = o.optBoolean("proxyEnabled", false)
+                            && isValidProxyHost(host) && port > 0;
+                    a.proxyScheme = "socks5".equals(
+                            o.optString("proxyScheme", "http"))
+                            ? "socks5" : "http";
+                    a.proxyHost = host;
+                    a.proxyPort = port;
                 } else {
                     // Safe import: never inherit automation/proxy.
                     a.autoApprove = false;
@@ -587,43 +735,71 @@ public final class Store {
                     a.proxyHost = "";
                     a.proxyPort = 0;
                 }
-                added++;
+                result.accountsAdded++;
             }
         }
         JSONArray pr = root.optJSONArray("prompts");
         if (pr != null) {
             for (int i = 0; i < pr.length(); i++) {
-                Prompt p = Prompt.fromJson(pr.getJSONObject(i));
+                JSONObject o = pr.optJSONObject(i);
+                if (o == null) { result.promptsSkipped++; continue; }
+                Prompt prompt = Prompt.fromJson(o);
                 boolean exists = false;
-                for (Prompt q : prompts) if (q.title.equalsIgnoreCase(p.title)) { exists = true; break; }
-                if (!exists && !p.body.isEmpty()) {
-                    p.id = UUID.randomUUID().toString();
-                    prompts.add(p);
+                for (Prompt q : prompts) {
+                    if (q.title.equalsIgnoreCase(prompt.title)) {
+                        exists = true;
+                        break;
+                    }
                 }
+                if (exists || prompt.body.isEmpty() || prompts.size() >= 200) {
+                    result.promptsSkipped++;
+                    continue;
+                }
+                prompt.id = UUID.randomUUID().toString();
+                prompts.add(prompt);
+                result.promptsAdded++;
             }
         }
         JSONObject settings = root.optJSONObject("settings");
         if (settings != null) {
             setThemePreset(settings.optInt("themePreset", themePreset()));
-            setWallpaperAlpha(settings.optInt("wallpaperAlpha", wallpaperAlpha()));
-            setWallpaperBlur(settings.optBoolean("wallpaperBlur", wallpaperBlur()));
+            setWallpaperAlpha(settings.optInt("wallpaperAlpha",
+                    wallpaperAlpha()));
+            setWallpaperBlur(settings.optBoolean("wallpaperBlur",
+                    wallpaperBlur()));
             setMaxWarmTabs(settings.optInt("maxWarmTabs", maxWarmTabs()));
-            setExternalLinkMode(settings.optString("externalLinkMode", externalLinkMode()));
             if (includeSecuritySettings) {
-                setAutoApprove(settings.optBoolean("defaultAutoApprove", autoApprove()));
-                setAutoApproveMode(settings.optString("defaultAutoApproveMode", autoApproveMode()));
-                setGuardSensitive(settings.optBoolean("defaultGuardSensitive", guardSensitive()));
-                setDefaultAutoChoiceMode(settings.optString("defaultAutoChoiceMode", defaultAutoChoiceMode()));
-                setDefaultAutoContinue(settings.optBoolean("defaultAutoContinue", defaultAutoContinue()));
-                setDefaultAutoRetry(settings.optBoolean("defaultAutoRetry", defaultAutoRetry()));
-                setGlobalProxy(settings.optBoolean("globalProxyEnabled", false),
+                String linkMode = settings.optString("externalLinkMode",
+                        externalLinkMode());
+                setExternalLinkMode("inside".equals(linkMode)
+                        ? "inside" : "browser");
+                setAutoApprove(settings.optBoolean("defaultAutoApprove",
+                        autoApprove()));
+                setAutoApproveMode("always".equals(settings.optString(
+                        "defaultAutoApproveMode", autoApproveMode()))
+                        ? "always" : "once");
+                setGuardSensitive(settings.optBoolean(
+                        "defaultGuardSensitive", guardSensitive()));
+                String choice = settings.optString("defaultAutoChoiceMode",
+                        defaultAutoChoiceMode());
+                setDefaultAutoChoiceMode(("safe".equals(choice)
+                        || "aggressive".equals(choice)) ? choice : "off");
+                setDefaultAutoContinue(settings.optBoolean(
+                        "defaultAutoContinue", defaultAutoContinue()));
+                setDefaultAutoRetry(settings.optBoolean("defaultAutoRetry",
+                        defaultAutoRetry()));
+                setGlobalProxy(settings.optBoolean("globalProxyEnabled",
+                                false),
                         settings.optString("globalProxyScheme", "http"),
                         settings.optString("globalProxyHost", ""),
                         settings.optInt("globalProxyPort", 0));
             }
+            // Safe import deliberately ignores externalLinkMode (S8):
+            // a backup must not silently switch external links into
+            // the in-app overlay.
         }
         saveAccounts();
         savePrompts();
-        return added;
+        return result;
     }
 }

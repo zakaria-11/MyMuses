@@ -38,6 +38,67 @@ public class FloatingService extends Service {
     private Store store;
     private Ui.Palette pal;
     private String selectedAccountId;
+    private final android.os.Handler handler =
+            new android.os.Handler(android.os.Looper.getMainLooper());
+    // While the panel is open, re-check the PIN grace period so the
+    // panel closes itself the moment it expires (S1).
+    private final Runnable pinWatch = new Runnable() {
+        @Override
+        public void run() {
+            if (panel == null) return;
+            if (store != null && store.pinCurrentlyLocked()) {
+                closePanel();
+                Toast.makeText(FloatingService.this,
+                        "Panel terkunci lagi (PIN kedaluwarsa)",
+                        Toast.LENGTH_SHORT).show();
+                return;
+            }
+            handler.postDelayed(this, 5000);
+        }
+    };
+
+    private void closePanel() {
+        handler.removeCallbacks(pinWatch);
+        removeView(panel);
+        panel = null;
+    }
+
+    /** Every panel action re-checks the PIN lock (S1): opening the
+     *  panel while unlocked must not grant actions after expiry. */
+    private boolean guardPanelAction() {
+        store = new Store(this);
+        if (store.pinCurrentlyLocked()) {
+            closePanel();
+            Toast.makeText(this, "My Muses terkunci — buka aplikasi "
+                    + "dan masukkan PIN dulu", Toast.LENGTH_SHORT).show();
+            return false;
+        }
+        return true;
+    }
+
+    private int screenWidth() {
+        return getResources().getDisplayMetrics().widthPixels;
+    }
+
+    private int screenHeight() {
+        return getResources().getDisplayMetrics().heightPixels;
+    }
+
+    private void clampBubble() {
+        int size = Ui.dp(this, 56);
+        bubbleParams.x = Math.max(0,
+                Math.min(bubbleParams.x, screenWidth() - size));
+        bubbleParams.y = Math.max(0,
+                Math.min(bubbleParams.y, screenHeight() - size));
+    }
+
+    private void clampPanel(int widthDp) {
+        int w = Ui.dp(this, widthDp);
+        panelParams.x = Math.max(0,
+                Math.min(panelParams.x, Math.max(0, screenWidth() - w)));
+        panelParams.y = Math.max(0, Math.min(panelParams.y,
+                Math.max(0, screenHeight() - Ui.dp(this, 200))));
+    }
 
     @Override
     public IBinder onBind(Intent intent) {
@@ -62,6 +123,7 @@ public class FloatingService extends Service {
 
     @Override
     public void onDestroy() {
+        handler.removeCallbacksAndMessages(null);
         removeView(panel);
         removeView(bubble);
         panel = null;
@@ -139,8 +201,16 @@ public class FloatingService extends Service {
         bubbleParams.x = Ui.dp(this, 16);
         bubbleParams.y = Ui.dp(this, 220);
         bubble = b;
+        b.setFilterTouchesWhenObscured(true);
         b.setOnTouchListener(new DragListener());
-        wm.addView(bubble, bubbleParams);
+        try {
+            wm.addView(bubble, bubbleParams);
+        } catch (Throwable t) {
+            bubble = null;
+            Toast.makeText(this, "Bubble gagal ditampilkan",
+                    Toast.LENGTH_SHORT).show();
+            stopSelf();
+        }
     }
 
     private final class DragListener implements View.OnTouchListener {
@@ -165,6 +235,7 @@ public class FloatingService extends Service {
                     if (moved) {
                         bubbleParams.x = startX + dx;
                         bubbleParams.y = startY + dy;
+                        clampBubble();
                         try {
                             wm.updateViewLayout(bubble, bubbleParams);
                         } catch (Throwable ignored) { }
@@ -182,8 +253,7 @@ public class FloatingService extends Service {
 
     private void togglePanel() {
         if (panel != null) {
-            removeView(panel);
-            panel = null;
+            closePanel();
             return;
         }
         store = new Store(this); // fresh accounts/status
@@ -213,16 +283,26 @@ public class FloatingService extends Service {
             });
             lockedCol.addView(openApp);
             panel = lockedCol;
+            lockedCol.setFilterTouchesWhenObscured(true);
+            lockedCol.setOnTouchListener((v, event) -> {
+                if (event.getAction() == MotionEvent.ACTION_OUTSIDE) {
+                    closePanel();
+                    return true;
+                }
+                return false;
+            });
             panelParams = new WindowManager.LayoutParams(
                     Ui.dp(this, 300), WindowManager.LayoutParams.WRAP_CONTENT,
                     overlayType(),
                     WindowManager.LayoutParams.FLAG_WATCH_OUTSIDE_TOUCH
+                            | WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL
                             | (store.secureScreen()
                                     ? WindowManager.LayoutParams.FLAG_SECURE : 0),
                     PixelFormat.TRANSLUCENT);
             panelParams.gravity = Gravity.TOP | Gravity.START;
-            panelParams.x = Math.max(0, bubbleParams.x - Ui.dp(this, 40));
+            panelParams.x = bubbleParams.x - Ui.dp(this, 40);
             panelParams.y = bubbleParams.y + Ui.dp(this, 64);
+            clampPanel(300);
             try {
                 wm.addView(panel, panelParams);
             } catch (Throwable t) {
@@ -271,11 +351,13 @@ public class FloatingService extends Service {
             row.addView(texts, Ui.weight());
             Button open = smallButton("Buka");
             open.setOnClickListener(v -> {
+                if (!guardPanelAction()) return;
                 selectedAccountId = a.id;
                 openAccount(a.id, null);
             });
             row.addView(open);
             row.setOnClickListener(v -> {
+                if (!guardPanelAction()) return;
                 selectedAccountId = a.id;
                 togglePanel();
                 togglePanel();
@@ -302,6 +384,7 @@ public class FloatingService extends Service {
         actions.setPadding(0, Ui.dp(this, 10), 0, 0);
         Button send = smallButton("Isi ke akun");
         send.setOnClickListener(v -> {
+            if (!guardPanelAction()) return;
             String text = prompt.getText().toString().trim();
             if (text.isEmpty() || selectedAccountId == null) {
                 Toast.makeText(this, "Pilih akun dan isi prompt dulu",
@@ -313,16 +396,41 @@ public class FloatingService extends Service {
         actions.addView(send, Ui.weight());
         Button auto = smallButton(autoLabel());
         auto.setOnClickListener(v -> {
+            if (!guardPanelAction()) return;
+            // Reload right before saving so a toggle here cannot
+            // overwrite changes MainActivity made meanwhile (H2).
+            store = new Store(this);
             Store.Account a = store.byId(selectedAccountId);
             if (a == null) return;
-            boolean turnOn = !(a.autoApprove && !"off".equals(a.autoChoiceMode));
-            a.autoApprove = turnOn;
-            a.autoChoiceMode = turnOn ? "safe" : "off";
-            store.saveAccounts();
-            auto.setText(autoLabel());
-            Toast.makeText(this,
-                    "Otomasi " + a.name + (turnOn ? " aktif (izin + pilihan aman)" : " mati"),
-                    Toast.LENGTH_SHORT).show();
+            boolean anyOn = a.autoApprove
+                    || !"off".equals(a.autoChoiceMode)
+                    || a.autoContinue || a.autoRetry;
+            if (anyOn) {
+                // Honest OFF: every automation stops, including
+                // continue/retry. An aggressive choice mode is
+                // switched off explicitly, never silently rewritten
+                // to safe while claiming ON (M16).
+                a.autoApprove = false;
+                a.autoChoiceMode = "off";
+                a.autoContinue = false;
+                a.autoRetry = false;
+                store.saveAccounts();
+                auto.setText(autoLabel());
+                Toast.makeText(this, "Semua otomasi " + a.name
+                        + " mati (izin, pilihan, lanjut, retry)",
+                        Toast.LENGTH_SHORT).show();
+            } else {
+                a.autoApprove = true;
+                a.autoChoiceMode = "safe";
+                // autoContinue/autoRetry stay off; the label says
+                // "sebagian" so ON never overclaims.
+                store.saveAccounts();
+                auto.setText(autoLabel());
+                Toast.makeText(this, "Otomasi " + a.name
+                        + " aktif sebagian: izin + pilihan aman. "
+                        + "Lanjut/retry tetap mati.",
+                        Toast.LENGTH_SHORT).show();
+            }
         });
         actions.addView(auto, Ui.weight());
         col.addView(actions);
@@ -334,21 +442,45 @@ public class FloatingService extends Service {
         stop.setLayoutParams(slp);
         col.addView(stop);
 
-        ScrollView scroll = new ScrollView(this);
+        final int maxPanelHeight = Math.min(Ui.dp(this, 560),
+                (int) (screenHeight() * 0.82f));
+        ScrollView scroll = new ScrollView(this) {
+            @Override
+            protected void onMeasure(int widthSpec, int heightSpec) {
+                int capped = MeasureSpec.makeMeasureSpec(
+                        maxPanelHeight, MeasureSpec.AT_MOST);
+                super.onMeasure(widthSpec, capped);
+            }
+        };
         scroll.addView(col);
+        scroll.setFilterTouchesWhenObscured(true);
+        scroll.setOnTouchListener((v, event) -> {
+            if (event.getAction() == MotionEvent.ACTION_OUTSIDE) {
+                closePanel();
+                return true;
+            }
+            return false;
+        });
         panel = scroll;
         panelParams = new WindowManager.LayoutParams(
-                Ui.dp(this, 320), WindowManager.LayoutParams.WRAP_CONTENT,
+                Ui.dp(this, 320),
+                WindowManager.LayoutParams.WRAP_CONTENT,
                 overlayType(),
                 WindowManager.LayoutParams.FLAG_WATCH_OUTSIDE_TOUCH
+                        | WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL
                         | (store.secureScreen()
                                 ? WindowManager.LayoutParams.FLAG_SECURE : 0),
                 PixelFormat.TRANSLUCENT);
         panelParams.gravity = Gravity.TOP | Gravity.START;
-        panelParams.x = Math.max(0, bubbleParams.x - Ui.dp(this, 40));
+        panelParams.x = bubbleParams.x - Ui.dp(this, 40);
         panelParams.y = bubbleParams.y + Ui.dp(this, 64);
+        clampPanel(320);
+        panelParams.y = Math.min(panelParams.y,
+                Math.max(0, screenHeight() - maxPanelHeight));
         try {
             wm.addView(panel, panelParams);
+            handler.removeCallbacks(pinWatch);
+            handler.postDelayed(pinWatch, 5000);
         } catch (Throwable t) {
             panel = null;
             Toast.makeText(this, "Panel mengambang gagal dibuka", Toast.LENGTH_SHORT).show();
@@ -356,9 +488,15 @@ public class FloatingService extends Service {
     }
 
     private String autoLabel() {
-        Store.Account a = store.byId(selectedAccountId);
-        boolean on = a != null && a.autoApprove && !"off".equals(a.autoChoiceMode);
-        return on ? "⚡ Auto ON" : "⚡ Auto OFF";
+        Store.Account a = store == null ? null
+                : store.byId(selectedAccountId);
+        if (a == null) return "⚡ Auto OFF";
+        boolean anyOn = a.autoApprove || !"off".equals(a.autoChoiceMode)
+                || a.autoContinue || a.autoRetry;
+        boolean allOn = a.autoApprove && !"off".equals(a.autoChoiceMode)
+                && a.autoContinue && a.autoRetry;
+        if (allOn) return "⚡ Auto ON";
+        return anyOn ? "⚡ Auto sebagian" : "⚡ Auto OFF";
     }
 
     private Button smallButton(String label) {
@@ -378,9 +516,6 @@ public class FloatingService extends Service {
         intent.putExtra("openAccountId", accountId);
         if (fillText != null) intent.putExtra("fillText", fillText);
         startActivity(intent);
-        if (panel != null) {
-            removeView(panel);
-            panel = null;
-        }
+        closePanel();
     }
 }
