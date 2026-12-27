@@ -4,7 +4,7 @@
 Gagal (exit 1) bila ada referensi yang hilang:
 - dex tidak berurutan / ada celah (sisa dex lama), manifest,
   resources.arsc, atau assets/bridge.js tidak ada;
-- package/versionCode/versionName APK != app/build.gradle.kts;
+- package/versionCode/versionName APK != AppVersion.java (satu sumber versi);
 - komponen manifest (activity/service/provider/receiver) yang
   class-nya tidak terdefinisi di dex mana pun;
 - initializer androidx.startup yang aktif tapi class-nya hilang,
@@ -20,17 +20,34 @@ Gagal (exit 1) bila ada referensi yang hilang:
 Jalankan: python3 tests/verify-apk.py <path.apk>
 Dipanggil otomatis di akhir build-manual.sh.
 """
+import glob
 import os
 import re
+import shutil
 import struct
 import subprocess
 import sys
 import zipfile
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-AAPT2 = os.environ.get(
-    "AAPT2",
-    os.path.expanduser("~/android-sdk/build-tools/35.0.0/aapt2"))
+def _find_aapt2():
+    env = os.environ.get("AAPT2")
+    if env:
+        return env
+    default = os.path.expanduser(
+        "~/android-sdk/build-tools/35.0.0/aapt2")
+    if os.path.isfile(default):
+        return default
+    android_home = os.environ.get("ANDROID_HOME")
+    if android_home:
+        candidates = sorted(glob.glob(os.path.join(
+            android_home, "build-tools", "*", "aapt2")))
+        if candidates:
+            return candidates[-1]
+    return shutil.which("aapt2") or default
+
+
+AAPT2 = _find_aapt2()
 
 failures = []
 notes = []
@@ -117,9 +134,9 @@ def main():
         return 1
 
     # Versi yang diharapkan dari gradle (sumber kebenaran bersama).
-    gradle = open(os.path.join(ROOT, "app/build.gradle.kts")).read()
-    want_code = re.search(r"versionCode = (\d+)", gradle).group(1)
-    want_name = re.search(r'versionName = "([^"]+)"', gradle).group(1)
+    gradle = open(os.path.join(ROOT, "app/src/main/java/id/jek/museng/AppVersion.java"), encoding="utf-8").read()
+    want_code = re.search(r"CODE = (\d+)", gradle).group(1)
+    want_name = re.search(r'NAME = "([^"]+)"', gradle).group(1)
 
     with zipfile.ZipFile(apk) as z:
         names = z.namelist()

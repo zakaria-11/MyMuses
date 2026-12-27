@@ -121,7 +121,9 @@
     'requires approval', 'permintaan izin', 'muse ingin', 'muse wants',
     'ingin menggunakan', 'wants to use', 'tool call', 'panggilan alat',
     'meminta izin', 'asking for permission', 'izin diperlukan',
-    'permission required', 'setujui permintaan', 'approve this request'
+    'permission required', 'setujui permintaan', 'approve this request',
+    'perlu ditinjau', 'needs review', 'review required',
+    'tinjau permintaan ini', 'review this request'
   ];
 
   var SENSITIVE_CUES = [
@@ -166,10 +168,23 @@
     if (label === 'tinjau' || label === 'review' ||
         l.indexOf(' tinjau permintaan ') >= 0 || l.indexOf(' review request ') >= 0 ||
         l.indexOf(' tinjau izin ') >= 0 || l.indexOf(' review permission ') >= 0) return 'review';
+    // Penolakan dicek sebelum label final: tidak pernah diklik.
     if (label === 'deny' || label === 'tolak' || label === 'decline' ||
-        label === 'jangan izinkan' || label === 'do not allow') return 'deny';
+        label === 'jangan izinkan' || label === 'do not allow' ||
+        label === 'jangan gunakan' || label === 'jangan pakai' ||
+        label === "don't use" || label === 'do not use' ||
+        label === 'batal' || label === 'cancel' ||
+        label === 'tidak' || label === 'no') return 'deny';
     if (label === 'konfirmasi' || label === 'confirm' || label === 'lanjutkan' ||
         label === 'continue' || label === 'selesai' || label === 'done') return 'confirm';
+    // Label final kartu izin (bukti HP Aja v4.3.0: kartu
+    // "Perlu ditinjau: Gunakan browser yang sudah masuk…"
+    // dengan tombol Gunakan browser / Jangan gunakan).
+    // Hanya diklik dalam konteks kartu kuat (tryAutoApprove).
+    if (label === 'gunakan browser' || label === 'use browser' ||
+        label === 'gunakan' || label === 'pakai' || label === 'use' ||
+        label === 'ya' || label === 'yes' || label === 'ok' ||
+        label === 'oke') return 'final';
     return null;
   }
 
@@ -328,6 +343,31 @@
         doClick(ci, 'auto_approved');
         return 'approved';
       }
+    }
+
+    // 2b) Label final (Gunakan browser/Ya/OK/…) hanya dalam
+    // konteks kartu kuat: tombol penolakan sekartu ATAU penanda
+    // kartu eksplisit (Perlu ditinjau/meminta izin/…) di teks
+    // sekitar tanpa label tombol itu sendiri. Di luar kartu,
+    // Ya/OK biasa tidak pernah diklik.
+    function strongCardContext(item) {
+      for (var d = 0; d < items.length; d++) {
+        if (items[d].kind === 'deny'
+            && sameApprovalCard(item.el, items[d].el)) return true;
+      }
+      var ctx = ancestorText(item.el, 7);
+      if (item.label) ctx = ctx.split(item.label).join(' ');
+      return !!containsAny(ctx, APPROVAL_CUES);
+    }
+    for (var f = 0; f < items.length; f++) {
+      var fi = items[f];
+      if (fi.kind !== 'final' && fi.kind !== 'confirm') continue;
+      if (recentlyClicked(fi.el, 6000)) continue;
+      if (!strongCardContext(fi)) continue;
+      var cueF = sensitiveHit(fi);
+      if (cueF) { sawSensitive = true; reportBlocked(fi, cueF); continue; }
+      doClick(fi, 'auto_approved');
+      return 'approved';
     }
 
     // 3) No allow button yet: open the approval card via Tinjau/Review.
@@ -604,7 +644,8 @@
     try {
       var items = clickables();
       for (var i = 0; i < items.length; i++) {
-        if (items[i].kind !== 'confirm') return true;
+        if (items[i].kind !== 'confirm'
+            && items[i].kind !== 'deny') return true;
       }
     } catch (e) { /* ignore */ }
     return false;
@@ -1020,13 +1061,41 @@
   // and intercept download clicks while the blob is still alive.
   var blobRegistry = {};   // url -> Blob
   var blobRegistryOrder = [];
+  var blobRegistryBytes = 0;
+  // Audit v4.3.1: registry dibatasi byte, bukan cuma jumlah.
+  // Total tertahan maks 25 MB (satu file unduhan terbesar);
+  // entri tertua dibuang dulu, blob >25 MB tidak ditahan sama
+  // sekali (unduhannya memang ditolak too_large).
+  var BLOB_REGISTRY_MAX_BYTES = 25 * 1024 * 1024;
+  var BLOB_REGISTRY_MAX_COUNT = 8;
+  function blobSize(blob) {
+    return (blob && typeof blob.size === 'number' && blob.size > 0)
+      ? blob.size : 0;
+  }
+  function forgetBlob(url) {
+    if (blobRegistry[url]) {
+      blobRegistryBytes -= blobSize(blobRegistry[url]);
+      delete blobRegistry[url];
+    }
+    var i = blobRegistryOrder.indexOf(url);
+    if (i >= 0) blobRegistryOrder.splice(i, 1);
+  }
   function rememberBlob(url, blob) {
     try {
       if (!url || !blob) return;
-      if (!blobRegistry[url]) blobRegistryOrder.push(url);
+      var size = blobSize(blob);
+      if (size > BLOB_REGISTRY_MAX_BYTES) { forgetBlob(url); return; }
+      if (blobRegistry[url]) {
+        blobRegistryBytes -= blobSize(blobRegistry[url]);
+        var at = blobRegistryOrder.indexOf(url);
+        if (at >= 0) blobRegistryOrder.splice(at, 1);
+      }
       blobRegistry[url] = blob;
-      while (blobRegistryOrder.length > 8) {
-        delete blobRegistry[blobRegistryOrder.shift()];
+      blobRegistryOrder.push(url);
+      blobRegistryBytes += size;
+      while (blobRegistryOrder.length > BLOB_REGISTRY_MAX_COUNT
+          || blobRegistryBytes > BLOB_REGISTRY_MAX_BYTES) {
+        forgetBlob(blobRegistryOrder[0]);
       }
     } catch (e) { /* registry is best-effort */ }
   }
@@ -1190,5 +1259,15 @@
                           sameApprovalCard: sameApprovalCard,
                           rememberBlob: rememberBlob,
                           blobRegistry: blobRegistry,
-                          downloadBlobInternal: downloadBlobInternal };
+                          blobRegistryBytes: function () {
+                            return blobRegistryBytes;
+                          },
+                          blobRegistryOrder: function () {
+                            return blobRegistryOrder.slice();
+                          },
+                          downloadBlobInternal: downloadBlobInternal,
+                          resetApproveThrottle: function () {
+                            lastActionAt = 0;
+                            window.__musengAwaitConfirm = 0;
+                          } };
 })();

@@ -11,6 +11,11 @@ export PATH=$JAVA_HOME/bin:$PATH
 BT=$HOME/android-sdk/build-tools/35.0.0
 AJ=$HOME/android-sdk/platforms/android-35/android.jar
 cd "$(dirname "$0")"
+# Gate regresi sebelum build: semua tes JVM/bridge/statis/versi.
+sh tests/run-all.sh
+# SATU sumber versi dari AppVersion.java.
+VERSION_CODE=$(sed -n 's/.*CODE = \([0-9]*\);.*/\1/p' app/src/main/java/id/jek/museng/AppVersion.java)
+VERSION_NAME=$(sed -n 's/.*NAME = "\([^"]*\)";.*/\1/p' app/src/main/java/id/jek/museng/AppVersion.java)
 mkdir -p build-manual/deps build-manual/gen
 
 python3 build-manual.py
@@ -60,7 +65,7 @@ $BT/aapt2 link -o build-manual/base.apk -I $AJ \
   --java build-manual/gen \
   --extra-packages "$EXTRA_PACKAGES" \
   --min-sdk-version 29 --target-sdk-version 35 \
-  --version-code 421 --version-name 4.2.1 \
+  --version-code "$VERSION_CODE" --version-name "$VERSION_NAME" \
   build-manual/merged.zip
 
 CP=$(python3 -c "
@@ -103,13 +108,13 @@ $BT/zipalign -f 4 build-manual/unsigned.apk build-manual/aligned.apk
   -storepass android -keypass android -alias androiddebugkey -keyalg RSA -keysize 2048 \
   -validity 10000 -dname 'CN=Android Debug,O=Android,C=US'
 mkdir -p "$HOME/workspace/your_files"
-APK="$HOME/workspace/your_files/MyMuses-v4.2.1.apk"
+APK="$HOME/workspace/your_files/MyMuses-v$VERSION_NAME.apk"
 $BT/apksigner sign --ks build-manual/debug.keystore --ks-pass pass:android \
   --key-pass pass:android --out "$APK" \
   build-manual/aligned.apk
 $BT/apksigner verify --print-certs "$APK" | head -n 3
-# Verifikasi silang dex/resource/manifest: gagal build bila ada
-# referensi class/resource yang hilang atau initializer terlarang.
-python3 tests/verify-apk.py "$APK"
+# Gate APK: verify-apk + assert fingerprint sertifikat terpasang.
+# Build GAGAL bila tanda tangan beda dari yang terpasang di HP Aja.
+sh tests/run-all.sh --apk-only "$APK"
 ls -lh "$APK"
 echo BUILD_OK

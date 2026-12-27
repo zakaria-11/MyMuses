@@ -69,6 +69,25 @@ public class SessionPoolPolicyTest {
         check("freeSlots 3-1=2", SessionPoolPolicy.freeSlots(1, 3) == 2);
         check("freeSlots tidak negatif", SessionPoolPolicy.freeSlots(5, 3) == 0);
 
+        // Audit v4.3.0: satu aturan proteksi eviction + trim.
+        java.util.List<String> none = Arrays.asList();
+        check("proteksi aktif", SessionPoolPolicy.isProtected(
+                "a1", "a1", none, none, none, none, none, null));
+        check("proteksi bekerja", SessionPoolPolicy.isProtected(
+                "a2", "a1", Arrays.asList("a2"), none, none, none, none, null));
+        check("proteksi diskusi", SessionPoolPolicy.isProtected(
+                "a3", "a1", none, Arrays.asList("a3"), none, none, none, null));
+        check("proteksi broadcast sisa", SessionPoolPolicy.isProtected(
+                "a4", "a1", none, none, Arrays.asList("a4"), none, none, null));
+        check("proteksi approve-all sisa", SessionPoolPolicy.isProtected(
+                "a5", "a1", none, none, none, Arrays.asList("a5"), none, null));
+        check("proteksi warm-up antrean", SessionPoolPolicy.isProtected(
+                "a6", "a1", none, none, none, none, Arrays.asList("a6"), null));
+        check("proteksi pending-fill", SessionPoolPolicy.isProtected(
+                "a7", "a1", none, none, none, none, none, "a7"));
+        check("idle tidak terproteksi", !SessionPoolPolicy.isProtected(
+                "a8", "a1", none, none, none, none, none, null));
+
         System.out.println("SESSION_POOL_TESTS_OK " + passed + "/" + passed);
     }
 }

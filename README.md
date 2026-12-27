@@ -1,4 +1,4 @@
-# My Muses v4.2.1
+# My Muses v4.3.1
 
 Manajer multi-akun Muse untuk Android. Tiap akun punya tab WebView dengan
 sesi login terisolasi, jadi pindah akun tidak perlu login ulang.
@@ -7,6 +7,83 @@ Package baru `id.jek.museng` — bisa dipasang berdampingan dengan
 museng-switcher lama (`org.museswitcher.plus`) untuk dibandingkan.
 Karena package berbeda, akun perlu login sekali lagi di app ini.
 
+- **Verifikasi keamanan lanjutan (v4.3.1):** gerbang 64 KB
+  bridge eksak per type (substring blob_download tidak membuka),
+  registry blob cap 25 MB total tertua dibuang, warm-up dan
+  setujui-semua memasang proxy akun yang diproses atau berhenti
+  dengan outcome jujur, token intent internal berotasi per
+  proses (tidak disimpan ke disk), hasil attach layar PIN
+  diperiksa fail-closed.
+- **Interface My Muses + HUB panel skala besar (v4.3.0):**
+  bottom nav 5 destinasi Akun/Tim/Prompt/Web/Setelan dengan badge
+  perhatian dan long-press Akun = switcher cepat. Dashboard Akun:
+  kartu vonis perlu perhatian, grid 6 metrik jujur, chip filter,
+  kartu akun cincin identitas + sheet detail, FAB + Akun, mode
+  ringkas untuk banyak akun. Tab Tim mode HUB: strip status padat
+  (akun n/100, online n/total, bekerja, izin menunggu, antrean,
+  sesi aktif n/maks), ketuk perlu-perhatian menyaring panel,
+  Panaskan/Setujui semua/Broadcast di atas daftar, filter chip +
+  pencarian, daftar panel RecyclerView+DiffUtil (akun tidak
+  dibatasi, WebView aktif tetap dibatasi preset Hemat 2 /
+  Seimbang 3 / Kencang 5 / Maks 8), warming up progres x/y dengan
+  penanda panel, nomor antrean slot di panel. Bilah identitas
+  persisten di Tim/Prompt/Web dan rel panel perpindahan di layar
+  Web: ketuk langsung pindah akun menghormati antrean slot, akun
+  bekerja tidak dibuang. Gelembung akun melayang: bubble avatar
+  akun aktif cincin identitas + badge perhatian, ketuk membuka
+  tumpukan gelembung akun di atas aksi panel lama, ketuk satu
+  gelembung langsung membuka akun itu. Status HUB, rel, dan
+  gelembung satu sumber; online hanya sesi termuat yang terbukti
+  login, tanpa persen token palsu.
+- **Gerbang Pra-Kirim Fail-Closed (v4.3.0):** sebelum broadcast,
+  diskusi, dan setujui-semua menyentuh akun, login sehat, guard
+  sensitif, slot sesi, dan composer/kartu diverifikasi dari
+  sinyal nyata. Gagal satu syarat = akun dilewati dan alasannya
+  dilaporkan; draf composer tidak pernah ditimpa.
+- **Tombol kembali (v4.3.0):** kembali sistem/gestur dari layar
+  akun ke HUB, bukan mundur riwayat chat. Riwayat web hanya lewat
+  toolbar pill Web (‹ › ⟳ prompt unduhan menu). Overlay dan
+  bilah cari tertutup dulu; Ruang Tim kembali ke HUB; HUB keluar
+  normal.
+- **Audit keamanan (v4.3.0):** intent internal panel/notifikasi
+  distempel token rahasia app-private; extra panelAction/
+  openAccountId/fillText tanpa token valid diabaikan total, dan
+  setujui-semua lewat intent tetap wajib dialog konfirmasi.
+  Proxy fail-closed tanpa addDirect; load pertama akun ditunda
+  sampai proxy akun itu terpasang. Payload bridge dibatasi per
+  tipe (pesan biasa 64 KB, blob maks file 25 MB) dan decode blob
+  ditunda sampai pengguna mengonfirmasi unduhan. Label final
+  kartu izin "Gunakan browser" dikenali hanya dalam konteks
+  kartu kuat; tombol penolakan tidak pernah diklik.
+- **Approval Izin bersih (v4.3.0):** entri akun+status+judul sama
+  tidak menumpuk — baris lama diperbarui waktunya dan dihitung
+  (×N). Tombol Hapus per entri + Bersihkan semua. Entri menunggu
+  kedaluwarsa setelah 1 jam tanpa laporan ulang; duplikat lama
+  dibersihkan otomatis saat update. Data akun/sesi/pengaturan
+  tidak disentuh.
+- **Audit bug fungsional (v4.3.0):** radio dialog Diskusi lewat
+  helper standar ber-ID (semua radio/checkbox/switch satu helper),
+  reload resume me-render ulang bila data berubah dan merge
+  seobjek agar toggle dialog tidak ghost, onTrimMemory memakai
+  proteksi tab yang sama dengan eviction (approve-all/broadcast/
+  warm-up tidak dihancurkan), Stop setujui-semua dicek di tiap
+  poll, klik Tinjau tidak dihitung approved (approved hanya klik
+  final + kartu hilang terkonfirmasi, deadline per akun ber-cap
+  keras), layar PIN opaque, accept ekstensi file chooser
+  dipetakan ke MIME, unduhan IS_PENDING dan tidak ada dialog
+  unduhan di atas lock screen, antrean buka akun tidak mencuri
+  layar, akun tidur dibuka ke chat terakhirnya (lastUrl) bukan
+  home.
+- **Gate regresi (v4.3.0):** `sh tests/run-all.sh` menjalankan
+  tes JVM, bridge, cek statis/dialog/view-tree/versi, dan kunci
+  regresi per bug; dengan argumen APK juga verify-apk + assert
+  fingerprint sertifikat sama dengan yang terpasang
+  (`tests/expected-cert.txt`). Dipanggil `build-manual.sh` dan
+  CI. Versi satu sumber di `AppVersion.java`.
+- **Tema Monitor (v4.3.0):** preset Monitor Gelap (hitam/navy +
+  teal, oranye hanya perhatian, merah hanya kritis) dan Monitor
+  Terang (krem + hijau tua), kontras teks >= 4,5:1, status selalu
+  dot + teks. Kurangi animasi mematikan blur wallpaper.
 - **Panel melayang + satu tombol semua izin (v4.2.1):** bubble
   membuka panel berisi ringkasan nyata (akun, sesi aktif n/maks,
   izin menunggu — tanpa persen token palsu), tombol besar
@@ -216,7 +293,7 @@ Karena package berbeda, akun perlu login sekali lagi di app ini.
 ## Build
 
 `./build-manual.sh` (javac + aapt2 + d8 + apksigner, tanpa Gradle daemon)
-menghasilkan `~/workspace/your_files/MyMuses-v4.2.1.apk` dan menjalankan `tests/verify-apk.py` di akhir build.
+menghasilkan `~/workspace/your_files/MyMuses-v<versi>.apk`, menjalankan gate `tests/run-all.sh` sebelum build dan gate APK (verify + fingerprint) di akhir build.
 Dependensi AndroidX/Material diunduh dari Maven resmi oleh
 `build-manual.py` (daftar pin hasil resolusi Gradle) dan resource
 library digabung `merge-res.py`, setara build Gradle/CI.

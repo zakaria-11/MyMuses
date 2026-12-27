@@ -25,6 +25,20 @@ public class FileChooserParserTest {
                 Arrays.asList("content://a/1", null, "", "content://a/1", "content://a/2"),
                 "content://a/3"),
                 Arrays.asList("content://a/1", "content://a/2", "content://a/3"));
+        check("accept ekstensi pdf dipetakan",
+                FileChooserParser.acceptMimes(new String[]{".pdf"}),
+                Arrays.asList("application/pdf"));
+        check("accept campuran mime+ekstensi",
+                FileChooserParser.acceptMimes(
+                        new String[]{"image/*", ".docx,.txt"}),
+                Arrays.asList("image/*",
+                        "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+                        "text/plain"));
+        check("accept ekstensi tak dikenal = tanpa batasan",
+                FileChooserParser.acceptMimes(new String[]{".xyz123"}),
+                Arrays.asList());
+        check("accept kosong = tanpa batasan",
+                FileChooserParser.acceptMimes(null), Arrays.asList());
         System.out.println("FileChooserParserTest " + pass + "/" + (pass + fail) + " passed");
         if (fail > 0) System.exit(1);
     }

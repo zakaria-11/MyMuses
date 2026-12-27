@@ -1,0 +1,144 @@
+#!/usr/bin/env python3
+"""Kunci regresi statis untuk bug yang sudah diperbaiki.
+
+Tiap cek menamai bug-nya; bila pola perbaikan hilang dari kode,
+gate gagal sebelum build. Ini pelengkap tes JVM/bridge, bukan
+pengganti uji HP fisik.
+"""
+import os
+import re
+import sys
+
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+MAIN = "app/src/main/java/id/jek/museng/MainActivity.java"
+BRIDGE = "app/src/main/assets/bridge.js"
+
+
+def read(rel):
+    with open(os.path.join(ROOT, rel), encoding="utf-8") as f:
+        return f.read()
+
+
+CHECKS = []
+
+
+def check(name, cond):
+    CHECKS.append((name, bool(cond)))
+
+
+def main():
+    main_java = read(MAIN)
+    bridge = read(BRIDGE)
+    store = read("app/src/main/java/id/jek/museng/Store.java")
+    team = read("app/src/main/java/id/jek/museng/TeamData.java")
+    manifest = read("app/src/main/AndroidManifest.xml")
+
+    # --- Audit keamanan v4.3.0 ---
+    check("HIGH intent: token internal diverifikasi",
+          "InternalIntentAuth" in main_java
+          and "intentInjectionBlocked" in main_java)
+    check("HIGH intent: approve_all via intent tetap konfirmasi",
+          "confirmApproveAll" in main_java)
+    check("MEDIUM proxy fail-closed: tanpa addDirect",
+          ".addDirect(" not in main_java)
+    check("MEDIUM proxy: load pertama ditunda pendingProxyLoadIds",
+          "pendingProxyLoadIds" in main_java)
+    check("LOW bridge: gerbang eksak BridgeGatePolicy",
+          "BridgeGatePolicy.accepts(json)" in main_java
+          and 'contains("\\"blob_download\\"")' not in main_java)
+    check("blob registry: cap byte 25MB + tertua dibuang",
+          "BLOB_REGISTRY_MAX_BYTES" in bridge
+          and "blobRegistryBytes" in bridge)
+    check("proxy latar: warm-up+approve-all ensureProxy",
+          main_java.count("ensureProxyForBackground(") >= 3
+          and "proxy tidak terpasang" in main_java
+          and "restoreActiveProxy" in main_java)
+    intent_auth = read(
+        "app/src/main/java/id/jek/museng/InternalIntentAuth.java")
+    check("token intent: per proses, tidak persisten",
+          "processToken" in intent_auth
+          and "putString(PREF" not in intent_auth
+          and "LEGACY_PREF" in intent_auth)
+    check("PIN: hasil attach diperiksa fail-closed",
+          "boolean attached = attach(rootFrame, lock" in main_java
+          and "showLockScreen/attach" in main_java)
+    check("LOW blob: decode setelah konfirmasi",
+          "confirmDownload" in main_java)
+
+    # --- Bridge Gunakan browser (bukti HP) ---
+    check("bridge: label gunakan browser",
+          "'gunakan browser'" in bridge)
+    check("bridge: jangan gunakan = penolakan",
+          "jangan gunakan" in bridge)
+
+    # --- Dedupe approval (perintah Hapus) ---
+    check("approval: semua tambah lewat addApproval dedupe",
+          "team.approvals.add" not in main_java
+          and main_java.count("team.addApproval(") >= 4)
+    check("approval: migrasi dedupe+kedaluwarsa saat load",
+          "migrateApprovals" in team)
+    check("approval: tombol Hapus + Bersihkan semua",
+          '"Hapus"' in main_java and '"Bersihkan semua"' in main_java)
+
+    # --- 6 bug fungsional audit ---
+    for widget in ("MaterialRadioButton", "MaterialCheckBox",
+                   "SwitchMaterial"):
+        count = main_java.count(f"new {widget}(this)")
+        check(f"radio/checkbox/switch {widget} hanya di helper ber-ID",
+              count == 1)
+    check("helper radio/check/switch generateViewId",
+          main_java.count("View.generateViewId()") >= 3)
+    check("onResume render bila data berubah",
+          "accountsSignature" in main_java)
+    check("reload merge seobjek (ghost toggle)",
+          "copyPersistedFrom" in store)
+    check("onTrimMemory memakai isTabProtected",
+          re.search(r"onTrimMemory.*?isTabProtected\(id\)",
+                    main_java, re.S) is not None)
+    check("proteksi mencakup warm-up + approve-all sisa",
+          "warmRemaining" in main_java
+          and "approveRemaining" in main_java
+          and "remainingIds()" in main_java)
+    check("approve-all Stop dicek di poll",
+          main_java.count("isStopRequested()") >= 4)
+    check("klik Tinjau dihitung terpisah dari approved",
+          "approveAllReviewClicks" in main_java)
+    check("deadline approve-all cap keras",
+          "approveAllHardDeadline" in main_java
+          and "capDeadline" in main_java)
+    check("layar PIN opaque",
+          "lock.setBackgroundColor(opaque(pal.bg))" in main_java)
+
+    # --- Berikutnya audit ---
+    check("file chooser accept ekstensi dipetakan",
+          "FileChooserParser.acceptMimes" in main_java)
+    check("unduhan IS_PENDING",
+          "MediaStore.Downloads.IS_PENDING" in main_java)
+    check("dialog unduhan tidak di atas lock screen",
+          main_java.count("terkunci — unduhan ditolak") >= 2)
+    check("pending-open tidak mencuri layar",
+          "screen != Screen.TEAM && screen != Screen.BROWSER"
+          in main_java)
+    check("akun tidur dibuka ke lastUrl",
+          "LinkPolicy.startUrl(a.lastUrl, HOME_URL)" in main_java)
+    check("cap akun bukan 50 tersembunyi",
+          "accounts.size() < 500" in store)
+
+    # --- Tombol kembali + dialog ---
+    check("back dari Web ke HUB (BackPolicy)",
+          "BackPolicy" in main_java)
+    check("meta-data disabled tidak disentuh",
+          'android:value="disabled"' in manifest)
+
+    failed = [n for n, ok in CHECKS if not ok]
+    for name, ok in CHECKS:
+        print(("OK " if ok else "FAIL ") + name)
+    if failed:
+        print(f"CHECK_REGRESSIONS_FAILED {len(failed)}")
+        return 1
+    print(f"CHECK_REGRESSIONS_OK {len(CHECKS)} checks")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

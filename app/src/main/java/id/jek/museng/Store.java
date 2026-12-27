@@ -77,6 +77,7 @@ public final class Store {
             o.put("createdAt", createdAt);
             o.put("lastActiveAt", lastActiveAt);
             o.put("authState", authState);
+            o.put("lastUrl", lastUrl);
             return o;
         }
 
@@ -114,7 +115,47 @@ public final class Store {
             String auth = o.optString("authState", "unknown");
             a.authState = ("authenticated".equals(auth)
                     || "logged_out".equals(auth)) ? auth : "unknown";
+            // Only a plain muse.ai page may be restored as start URL.
+            a.lastUrl = LinkPolicy.startUrl(
+                    cap(o.optString("lastUrl", ""), 500), "");
             return a;
+        }
+
+        /**
+         * Merge persisted fields into this live object (reload on
+         * resume). Object identity is preserved so an open dialog
+         * holding this Account keeps toggling the real store entry
+         * instead of a detached copy (ghost toggle, audit v4.3.0).
+         * Runtime botState/lastUrl survive unless the stored copy
+         * carries a validated lastUrl and this one has none.
+         */
+        void copyPersistedFrom(Account other) {
+            name = other.name;
+            note = other.note;
+            color = other.color;
+            pinned = other.pinned;
+            desktopUa = other.desktopUa;
+            autoApprove = other.autoApprove;
+            autoApproveMode = other.autoApproveMode;
+            autoChoiceMode = other.autoChoiceMode;
+            autoContinue = other.autoContinue;
+            autoRetry = other.autoRetry;
+            guardSensitive = other.guardSensitive;
+            webPermissionMode = other.webPermissionMode;
+            keepAwake = other.keepAwake;
+            proxyEnabled = other.proxyEnabled;
+            proxyScheme = other.proxyScheme;
+            proxyHost = other.proxyHost;
+            proxyPort = other.proxyPort;
+            createdAt = other.createdAt;
+            lastActiveAt = Math.max(lastActiveAt, other.lastActiveAt);
+            if (!"unknown".equals(other.authState)) {
+                authState = other.authState;
+            }
+            if ((lastUrl == null || lastUrl.isEmpty())
+                    && other.lastUrl != null && !other.lastUrl.isEmpty()) {
+                lastUrl = other.lastUrl;
+            }
         }
     }
 
@@ -148,10 +189,12 @@ public final class Store {
         public String id;
         public String title;
         public String body;
+        public String category = "Umum";
 
         JSONObject toJson() throws Exception {
             JSONObject o = new JSONObject();
             o.put("id", id); o.put("title", title); o.put("body", body);
+            o.put("category", category);
             return o;
         }
 
@@ -160,6 +203,8 @@ public final class Store {
             p.id = cap(o.optString("id", UUID.randomUUID().toString()), 80);
             p.title = cap(o.optString("title", "Prompt"), 120);
             p.body = cap(o.optString("body", ""), 8000);
+            String cat = cap(o.optString("category", "Umum"), 40).trim();
+            p.category = cat.isEmpty() ? "Umum" : cat;
             return p;
         }
     }
@@ -212,17 +257,24 @@ public final class Store {
     }
 
     private void load() {
+        // Preserve live Account objects by id across reloads (see
+        // copyPersistedFrom); prompts are replaced wholesale.
+        Map<String, Account> liveById = new HashMap<>();
+        for (Account a : accounts) liveById.put(a.id, a);
         accounts.clear();
         prompts.clear();
         try {
             JSONArray arr = new JSONArray(safeString("accounts", "[]"));
-            for (int i = 0; i < arr.length() && accounts.size() < 50; i++) {
+            for (int i = 0; i < arr.length() && accounts.size() < 500; i++) {
                 // Skip one broken item, keep the rest (M17).
                 try {
                     JSONObject o = arr.optJSONObject(i);
                     if (o == null) continue;
-                    Account a = Account.fromJson(o);
-                    if (byId(a.id) != null) continue;
+                    Account parsed = Account.fromJson(o);
+                    if (byId(parsed.id) != null) continue;
+                    Account live = liveById.get(parsed.id);
+                    Account a = live != null ? live : parsed;
+                    if (live != null) live.copyPersistedFrom(parsed);
                     if (!o.has("autoApprove")) {
                         a.autoApprove = safeBoolean("autoApprove", false);
                         a.autoApproveMode = safeString("autoApproveMode", "once");
@@ -416,12 +468,12 @@ public final class Store {
     // ---- Theme & wallpaper ----
     public int themePreset() {
         if (prefs.contains("themePreset")) {
-            return clamp(safeInt("themePreset", 0), 0, 4);
+            return clamp(safeInt("themePreset", 0), 0, 6);
         }
         return "light".equals(themeMode()) ? 4 : 0;
     }
     public void setThemePreset(int v) {
-        prefs.edit().putInt("themePreset", clamp(v, 0, 4)).apply();
+        prefs.edit().putInt("themePreset", clamp(v, 0, 6)).apply();
     }
 
     /** UI opacity over the wallpaper, 40-100 (%). */
@@ -434,6 +486,11 @@ public final class Store {
 
     public boolean wallpaperBlur() { return safeBoolean("wallpaperBlur", true); }
     public void setWallpaperBlur(boolean v) { prefs.edit().putBoolean("wallpaperBlur", v).apply(); }
+
+    public boolean reduceAnimations() { return safeBoolean("reduceAnimations", false); }
+    public void setReduceAnimations(boolean v) {
+        prefs.edit().putBoolean("reduceAnimations", v).apply();
+    }
 
     // ---- Global proxy (all accounts, unless an account overrides) ----
     public boolean globalProxyEnabled() { return safeBoolean("globalProxyEnabled", false); }
@@ -480,6 +537,34 @@ public final class Store {
     }
     public int runtimePoolSize() {
         return Math.max(0, safeInt("runtime_pool_size", 0));
+    }
+
+    /** Id akun yang sesinya benar-benar termuat (pool WebView),
+     *  diterbitkan MainActivity supaya gelembung akun membaca
+     *  status online yang sama persis dengan HUB (v4.3.0). */
+    public void setRuntimeLoadedIds(java.util.Collection<String> ids) {
+        StringBuilder sb = new StringBuilder();
+        int n = 0;
+        if (ids != null) {
+            for (String id : ids) {
+                if (id == null || id.isEmpty()) continue;
+                if (sb.length() > 0) sb.append(',');
+                sb.append(id);
+                n++;
+            }
+        }
+        prefs.edit().putString("runtime_loaded_ids", sb.toString())
+                .putInt("runtime_pool_size", n)
+                .apply();
+    }
+    public boolean runtimeLoaded(String accountId) {
+        if (accountId == null) return false;
+        String raw = safeString("runtime_loaded_ids", "");
+        if (raw.isEmpty()) return false;
+        for (String id : raw.split(",")) {
+            if (accountId.equals(id)) return true;
+        }
+        return false;
     }
 
     /** Status sapuan "Setujui semua izin" (v4.2.0) dibaca panel

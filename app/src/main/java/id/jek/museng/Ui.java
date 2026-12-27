@@ -19,7 +19,8 @@ public final class Ui {
         public final int bg, surface, surfaceAlt, text, muted, border, accent, accent2, onAccent, danger, ok, warn;
 
         public static final String[] PRESET_NAMES = {
-                "Emerald", "Violet", "Sunset", "Ocean", "Paper"
+                "Emerald", "Violet", "Sunset", "Ocean", "Paper",
+                "Monitor Gelap", "Monitor Terang"
         };
 
         Palette(boolean dark) {
@@ -61,6 +62,31 @@ public final class Ui {
                     muted = 0xFF66707C; border = 0xFFE1E5E9;
                     accent = 0xFF0F766E; accent2 = 0xFF2563EB; onAccent = 0xFFFFFFFF;
                     danger = 0xFFDC2626; ok = 0xFF059669; warn = 0xFFD97706;
+                    break;
+                case 5: // Monitor Gelap: hitam/navy + teal,
+                    // oranye hanya perhatian, merah hanya kritis.
+                    dark = true;
+                    bg = withAlpha(0xFF070B12, a);
+                    surface = withAlpha(0xFF0D1522, a);
+                    surfaceAlt = withAlpha(0xFF142033, a);
+                    text = 0xFFF2F7FA; muted = 0xFFA8B8C4;
+                    border = 0xFF22344A;
+                    accent = 0xFF2DD4BF; accent2 = 0xFF38BDF8;
+                    onAccent = 0xFF04211C;
+                    danger = 0xFFF87171; ok = 0xFF34D399;
+                    warn = 0xFFFB923C;
+                    break;
+                case 6: // Monitor Terang: krem + hijau tua.
+                    dark = false;
+                    bg = withAlpha(0xFFF7F3EA, a);
+                    surface = withAlpha(0xFFFFFDF7, a);
+                    surfaceAlt = withAlpha(0xFFEFE7D8, a);
+                    text = 0xFF1C2420; muted = 0xFF556158;
+                    border = 0xFFD8CDB8;
+                    accent = 0xFF166534; accent2 = 0xFF0F766E;
+                    onAccent = 0xFFFFFFFF;
+                    danger = 0xFFB91C1C; ok = 0xFF15803D;
+                    warn = 0xFFB45309;
                     break;
                 default: // Emerald
                     dark = true;

@@ -2,6 +2,7 @@ package id.jek.museng;
 
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Collection;
 import java.util.Set;
 
 /**
@@ -91,5 +92,32 @@ final class SessionPoolPolicy {
     /** Free slots for warming up: never negative. */
     static int freeSlots(int poolSize, int max) {
         return Math.max(0, max - poolSize);
+    }
+
+    /**
+     * Single tab-protection rule shared by pool eviction AND
+     * onTrimMemory (audit v4.3.0: trim used a narrower rule and
+     * could destroy approve-all/broadcast/warm-up tabs mid-flight).
+     * Protected: active, working, discussion participants/current,
+     * broadcast remaining, approve-all current+remaining, warm-up
+     * current+queue, pending-fill target.
+     */
+    static boolean isProtected(String id, String activeId,
+                               Collection<String> workingIds,
+                               Collection<String> discussionIds,
+                               Collection<String> broadcastRemaining,
+                               Collection<String> approveRemaining,
+                               Collection<String> warmRemaining,
+                               String pendingFillId) {
+        if (id == null) return false;
+        if (id.equals(activeId) || id.equals(pendingFillId)) return true;
+        return contains(workingIds, id) || contains(discussionIds, id)
+                || contains(broadcastRemaining, id)
+                || contains(approveRemaining, id)
+                || contains(warmRemaining, id);
+    }
+
+    private static boolean contains(Collection<String> ids, String id) {
+        return ids != null && ids.contains(id);
     }
 }

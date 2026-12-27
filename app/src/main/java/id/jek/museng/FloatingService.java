@@ -14,6 +14,7 @@ import android.view.Gravity;
 import android.view.MotionEvent;
 import android.view.View;
 import android.view.WindowManager;
+import android.widget.FrameLayout;
 import android.widget.LinearLayout;
 import android.widget.TextView;
 import android.widget.Toast;
@@ -86,6 +87,68 @@ public class FloatingService extends Service {
         return true;
     }
 
+    private int attentionCount() {
+        int n = 0;
+        for (Store.Account a : store.accounts) {
+            if (store.runtimePendingApproval(a.id)
+                    || "logged_out".equals(a.authState)
+                    || "needs_auth".equals(store.runtimeStatus(a.id))) {
+                n++;
+            }
+        }
+        return n;
+    }
+
+    /** Bubble avatar akun aktif cincin identitas + badge perhatian. */
+    private View buildBubbleView() {
+        Store.Account a = store.byId(selectedAccountId);
+        if (a == null) a = store.byId(store.lastAccountId());
+        FrameLayout wrap = new FrameLayout(this);
+        TextView b = new TextView(this);
+        String letter = a != null && !a.name.trim().isEmpty()
+                ? a.name.trim().substring(0, 1).toUpperCase() : "⚡";
+        b.setText(letter);
+        b.setTextSize(22);
+        b.setTypeface(android.graphics.Typeface.DEFAULT,
+                android.graphics.Typeface.BOLD);
+        b.setTextColor(0xFFFFFFFF);
+        b.setGravity(Gravity.CENTER);
+        android.graphics.drawable.GradientDrawable bg =
+                new android.graphics.drawable.GradientDrawable();
+        bg.setShape(android.graphics.drawable.GradientDrawable.OVAL);
+        bg.setColor(a != null ? a.color : pal.accent);
+        bg.setStroke(Math.max(2, Ui.dp(this, 3)),
+                a != null ? a.color : pal.accent);
+        b.setBackground(bg);
+        b.setElevation(Ui.dp(this, 8));
+        int size = Ui.dp(this, 56);
+        FrameLayout.LayoutParams blp =
+                new FrameLayout.LayoutParams(size, size);
+        blp.gravity = Gravity.CENTER;
+        b.setLayoutParams(blp);
+        wrap.addView(b);
+        int attention = attentionCount();
+        if (attention > 0) {
+            TextView badge = new TextView(this);
+            badge.setText(String.valueOf(attention));
+            badge.setTextSize(11);
+            badge.setTypeface(android.graphics.Typeface.DEFAULT,
+                    android.graphics.Typeface.BOLD);
+            badge.setTextColor(0xFFFFFFFF);
+            badge.setGravity(Gravity.CENTER);
+            badge.setBackground(Ui.circle(pal.danger));
+            int bs = Ui.dp(this, 22);
+            FrameLayout.LayoutParams badgeLp =
+                    new FrameLayout.LayoutParams(bs, bs);
+            badgeLp.gravity = Gravity.TOP | Gravity.END;
+            badge.setLayoutParams(badgeLp);
+            wrap.addView(badge);
+        }
+        wrap.setFilterTouchesWhenObscured(true);
+        wrap.setOnTouchListener(new DragListener());
+        return wrap;
+    }
+
     private int screenWidth() {
         return getResources().getDisplayMetrics().widthPixels;
     }
@@ -95,7 +158,7 @@ public class FloatingService extends Service {
     }
 
     private void clampBubble() {
-        int size = Ui.dp(this, 56);
+        int size = Ui.dp(this, 64);
         bubbleParams.x = Math.max(0,
                 Math.min(bubbleParams.x, screenWidth() - size));
         bubbleParams.y = Math.max(0,
@@ -225,14 +288,7 @@ public class FloatingService extends Service {
             return;
         }
         wm = (WindowManager) getSystemService(WINDOW_SERVICE);
-        TextView b = new TextView(this);
-        b.setText("⚡");
-        b.setTextSize(24);
-        b.setTextColor(pal.onAccent);
-        b.setGravity(Gravity.CENTER);
-        b.setBackground(Ui.circle(pal.accent));
-        b.setElevation(Ui.dp(this, 8));
-        int size = Ui.dp(this, 56);
+        int size = Ui.dp(this, 64);
         bubbleParams = new WindowManager.LayoutParams(
                 size, size, overlayType(),
                 WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE,
@@ -240,9 +296,7 @@ public class FloatingService extends Service {
         bubbleParams.gravity = Gravity.TOP | Gravity.START;
         bubbleParams.x = Ui.dp(this, 16);
         bubbleParams.y = Ui.dp(this, 220);
-        bubble = b;
-        b.setFilterTouchesWhenObscured(true);
-        b.setOnTouchListener(new DragListener());
+        bubble = buildBubbleView();
         try {
             wm.addView(bubble, bubbleParams);
         } catch (Throwable t) {
@@ -257,6 +311,7 @@ public class FloatingService extends Service {
         private int startX, startY;
         private float touchX, touchY;
         private boolean moved;
+        private long downAt;
 
         @Override
         public boolean onTouch(View v, MotionEvent event) {
@@ -267,6 +322,7 @@ public class FloatingService extends Service {
                     touchX = event.getRawX();
                     touchY = event.getRawY();
                     moved = false;
+                    downAt = System.currentTimeMillis();
                     return true;
                 case MotionEvent.ACTION_MOVE: {
                     int dx = (int) (event.getRawX() - touchX);
@@ -283,7 +339,17 @@ public class FloatingService extends Service {
                     return true;
                 }
                 case MotionEvent.ACTION_UP:
-                    if (!moved) togglePanel();
+                    if (!moved) {
+                        if (System.currentTimeMillis() - downAt > 550) {
+                            // Long-press: menu bubble.
+                            panelAction("home", false);
+                            Toast.makeText(FloatingService.this,
+                                    "Membuka HUB My Muses",
+                                    Toast.LENGTH_SHORT).show();
+                        } else {
+                            togglePanel();
+                        }
+                    }
                     return true;
                 default:
                     return false;
@@ -367,50 +433,10 @@ public class FloatingService extends Service {
         header.addView(close);
         col.addView(header);
         col.addView(panelSummary());
+        col.addView(accountBubbles());
         col.addView(approveAllButton());
         col.addView(actionGrid());
         col.addView(automationQuick());
-
-        if (store.accounts.isEmpty()) {
-            col.addView(Ui.text(this, "Belum ada akun. Tambah dulu di aplikasi.",
-                    13, pal.muted, false));
-        }
-        for (Store.Account a : store.accounts) {
-            LinearLayout row = Ui.row(this);
-            row.setPadding(Ui.dp(this, 8), Ui.dp(this, 7), Ui.dp(this, 8), Ui.dp(this, 7));
-            boolean selected = a.id.equals(selectedAccountId);
-            row.setBackground(Ui.rounded(
-                    selected ? pal.surfaceAlt : pal.surface,
-                    selected ? pal.accent : pal.border, 12, this));
-            row.addView(Ui.avatar(this, a.name, a.color, 34));
-            LinearLayout texts = Ui.column(this);
-            texts.setPadding(Ui.dp(this, 10), 0, Ui.dp(this, 6), 0);
-            texts.addView(Ui.text(this, a.name, 14, pal.text, true));
-            String bot = store.runtimeStatus(a.id);
-            String status = "working".equals(bot) ? "Sedang bekerja…"
-                    : "needs_auth".equals(bot) || "logged_out".equals(a.authState)
-                            ? "Perlu login"
-                            : "authenticated".equals(a.authState) ? "Sudah login" : "Siap";
-            texts.addView(Ui.text(this, status, 12, pal.muted, false));
-            row.addView(texts, Ui.weight());
-            MaterialButton open = smallButton("Buka");
-            open.setOnClickListener(v -> {
-                if (!guardPanelAction()) return;
-                selectedAccountId = a.id;
-                openAccount(a.id, null);
-            });
-            row.addView(open);
-            row.setOnClickListener(v -> {
-                if (!guardPanelAction()) return;
-                selectedAccountId = a.id;
-                togglePanel();
-                togglePanel();
-            });
-            LinearLayout.LayoutParams lp = Ui.matchWrap();
-            lp.topMargin = Ui.dp(this, 6);
-            row.setLayoutParams(lp);
-            col.addView(row);
-        }
 
         TextInputEditText prompt = new TextInputEditText(themed());
         prompt.setHint("Prompt cepat untuk akun terpilih…");
@@ -531,6 +557,77 @@ public class FloatingService extends Service {
         }
     }
 
+
+    /** Tumpukan gelembung akun di atas aksi panel: ketuk satu
+     *  gelembung langsung membuka akun itu di My Muses. */
+    private View accountBubbles() {
+        LinearLayout bubbles = Ui.column(this);
+        TextView title = Ui.text(this, "Gelembung akun", 13, pal.text, true);
+        title.setPadding(0, Ui.dp(this, 10), 0, Ui.dp(this, 2));
+        bubbles.addView(title);
+        if (store.accounts.isEmpty()) {
+            bubbles.addView(Ui.text(this, "Belum ada akun. Tambah dulu di aplikasi.",
+                    13, pal.muted, false));
+        }
+        for (Store.Account a : store.accounts) {
+            LinearLayout row = Ui.row(this);
+            row.setPadding(Ui.dp(this, 8), Ui.dp(this, 7), Ui.dp(this, 8), Ui.dp(this, 7));
+            boolean selected = a.id.equals(selectedAccountId);
+            row.setBackground(Ui.rounded(
+                    selected ? pal.surfaceAlt : pal.surface,
+                    selected ? pal.accent : pal.border, 12, this));
+            row.addView(Ui.avatar(this, a.name, a.color, 34));
+            LinearLayout texts = Ui.column(this);
+            texts.setPadding(Ui.dp(this, 10), 0, Ui.dp(this, 6), 0);
+            texts.addView(Ui.text(this, a.name, 14, pal.text, true));
+            // Status sama persis dengan HUB (satu sumber HubPolicy
+            // + runtime sesi termuat dari MainActivity).
+            String bot = store.runtimeStatus(a.id);
+            boolean needs = "needs_auth".equals(bot)
+                    || "logged_out".equals(a.authState);
+            HubPolicy.Panel panel = new HubPolicy.Panel(
+                    a.id, a.name, a.note, a.color, a.lastActiveAt,
+                    store.runtimeLoaded(a.id),
+                    "authenticated".equals(a.authState) && !needs,
+                    needs, "working".equals(bot),
+                    store.runtimePendingApproval(a.id),
+                    0, false, false, "");
+            texts.addView(Ui.text(this, panel.statusLabel()
+                    + (store.runtimePendingApproval(a.id)
+                            ? "  ·  izin menunggu" : ""),
+                    12, pal.muted, false));
+            row.addView(texts, Ui.weight());
+            MaterialButton open = smallButton("Buka");
+            open.setOnClickListener(v -> {
+                if (!guardPanelAction()) return;
+                selectedAccountId = a.id;
+                openAccount(a.id, null);
+            });
+            row.addView(open);
+            row.setOnClickListener(v -> {
+                if (!guardPanelAction()) return;
+                selectedAccountId = a.id;
+                openAccount(a.id, null);
+            });
+            row.setOnLongClickListener(v -> {
+                if (!guardPanelAction()) return true;
+                selectedAccountId = a.id;
+                Toast.makeText(this,
+                        "Akun terpilih untuk prompt cepat: " + a.name,
+                        Toast.LENGTH_SHORT).show();
+                togglePanel();
+                togglePanel();
+                return true;
+            });
+            LinearLayout.LayoutParams lp = Ui.matchWrap();
+            lp.topMargin = Ui.dp(this, 6);
+            row.setLayoutParams(lp);
+            bubbles.addView(row);
+        }
+
+        return bubbles;
+    }
+
     /** Ringkasan data nyata saja: tidak ada persen token palsu. */
     private View panelSummary() {
         LinearLayout col = Ui.column(this);
@@ -615,6 +712,7 @@ public class FloatingService extends Service {
         intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK
                 | Intent.FLAG_ACTIVITY_SINGLE_TOP);
         intent.putExtra("panelAction", action);
+        InternalIntentAuth.stamp(this, intent);
         startActivity(intent);
         if (closeAfter) closePanel();
     }
@@ -788,6 +886,7 @@ public class FloatingService extends Service {
         intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_SINGLE_TOP);
         intent.putExtra("openAccountId", accountId);
         if (fillText != null) intent.putExtra("fillText", fillText);
+        InternalIntentAuth.stamp(this, intent);
         startActivity(intent);
         closePanel();
     }

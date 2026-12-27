@@ -286,10 +286,87 @@ const farDeny = fakeEl({ text: 'Tolak', parent: deep });
 assert.strictEqual(T.sameApprovalCard(allowBtn, farDeny), false);
 console.log('same approval card: OK');
 
-console.log('ALL BRIDGE TESTS PASSED');
-process.exit(0);
 
-// --- blob registry: retained Blob survives URL revocation ---
+// --- v4.3.0 bukti HP Aja: kartu "Gunakan browser" ---
+assert.strictEqual(T.classify('gunakan browser'), 'final');
+assert.strictEqual(T.classify('use browser'), 'final');
+assert.strictEqual(T.classify('jangan gunakan'), 'deny');
+assert.strictEqual(T.classify('batal'), 'deny');
+assert.strictEqual(T.classify('ya'), 'final');
+assert.strictEqual(T.classify('ok'), 'final');
+{
+  const card = fakeEl({ tag: 'DIV',
+    text: 'Perlu ditinjau: Gunakan browser yang sudah masuk untuk '
+      + 'Aja acakasal? Gunakan browser Jangan gunakan' });
+  const row = fakeEl({ tag: 'DIV', parent: card });
+  const useBtn = fakeEl({ text: 'Gunakan browser', parent: row });
+  const dontBtn = fakeEl({ text: 'Jangan gunakan', parent: row });
+  buttons = [useBtn, dontBtn];
+  T.resetApproveThrottle();
+  assert.strictEqual(sandbox.__musengApproveOnce(TOK), 'approved',
+    'Gunakan browser diklik dalam kartu Perlu ditinjau');
+  assert.strictEqual(useBtn.clicked, true);
+  assert.strictEqual(dontBtn.clicked, false,
+    'penolakan tidak pernah diklik');
+}
+console.log('kartu Gunakan browser: OK');
+
+// --- negatif: Ya/OK di luar kartu tidak diklik ---
+{
+  const plain = fakeEl({ tag: 'DIV', text: 'obrolan biasa saja' });
+  const yaBtn = fakeEl({ text: 'Ya', parent: plain });
+  const okBtn = fakeEl({ text: 'OK', parent: plain });
+  buttons = [yaBtn, okBtn];
+  T.resetApproveThrottle();
+  assert.strictEqual(sandbox.__musengApproveOnce(TOK), 'none');
+  assert.strictEqual(yaBtn.clicked, false);
+  assert.strictEqual(okBtn.clicked, false);
+}
+console.log('Ya/OK luar kartu: OK');
+
+// --- negatif: kartu sensitif tidak diklik ---
+{
+  const card = fakeEl({ tag: 'DIV',
+    text: 'Perlu ditinjau: pembayaran checkout total harga. '
+      + 'Gunakan browser Jangan gunakan' });
+  const row = fakeEl({ tag: 'DIV', parent: card });
+  const useBtn = fakeEl({ text: 'Gunakan browser', parent: row });
+  const dontBtn = fakeEl({ text: 'Jangan gunakan', parent: row });
+  buttons = [useBtn, dontBtn];
+  T.resetApproveThrottle();
+  assert.strictEqual(sandbox.__musengApproveOnce(TOK), 'sensitive');
+  assert.strictEqual(useBtn.clicked, false);
+  assert.strictEqual(dontBtn.clicked, false);
+}
+console.log('kartu sensitif dilewati: OK');
+
+// --- blob registry: cap byte 25MB, tertua dibuang (v4.3.1) ---
+const MB = 1024 * 1024;
 T.rememberBlob('blob:https://muse.ai/abc', { size: 3, type: 'x/y' });
 assert.strictEqual(T.blobRegistry['blob:https://muse.ai/abc'].size, 3);
-console.log('blobRegistry: OK');
+// 3 x 10MB: total tidak boleh >25MB, yang tertua (abc + b1) terbuang.
+T.rememberBlob('blob:b1', { size: 10 * MB, type: 'x/y' });
+T.rememberBlob('blob:b2', { size: 10 * MB, type: 'x/y' });
+T.rememberBlob('blob:b3', { size: 10 * MB, type: 'x/y' });
+assert(T.blobRegistryBytes() <= 25 * MB,
+  'registry bytes cap: ' + T.blobRegistryBytes());
+assert.strictEqual(T.blobRegistry['blob:b1'], undefined,
+  'entri tertua dibuang');
+assert(T.blobRegistry['blob:b3'], 'entri terbaru ditahan');
+// Blob tunggal >25MB tidak ditahan sama sekali.
+T.rememberBlob('blob:raksasa', { size: 26 * MB, type: 'x/y' });
+assert.strictEqual(T.blobRegistry['blob:raksasa'], undefined);
+assert(T.blobRegistryBytes() <= 25 * MB);
+// Ganti URL sama: byte tidak dihitung ganda.
+const before = T.blobRegistryBytes();
+T.rememberBlob('blob:b3', { size: 10 * MB, type: 'x/y' });
+assert.strictEqual(T.blobRegistryBytes(), before);
+// Cap jumlah tetap 8.
+for (let i = 0; i < 12; i++) {
+  T.rememberBlob('blob:kecil' + i, { size: 1, type: 'x/y' });
+}
+assert(T.blobRegistryOrder().length <= 8, 'registry count cap');
+console.log('blobRegistry cap byte+jumlah: OK');
+
+console.log('ALL BRIDGE TESTS PASSED');
+process.exit(0);

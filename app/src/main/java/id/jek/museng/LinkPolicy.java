@@ -110,6 +110,33 @@ public final class LinkPolicy {
         return uri;
     }
 
+    /**
+     * Initial URL for a (re)created account tab: the account's last
+     * Muse page, so a sleeping account reopened for approve-all
+     * lands on the chat holding the card instead of home (which
+     * produced false NONE). Only plain https muse.ai URLs are
+     * honoured; anything else falls back to home. String-parsed so
+     * it is JVM-testable without android.net.Uri.
+     */
+    public static String startUrl(String lastUrl, String home) {
+        if (lastUrl == null) return home;
+        String u = lastUrl.trim();
+        if (u.length() > 500 || u.contains(" ") || u.contains("\\")) {
+            return home;
+        }
+        String lower = u.toLowerCase(Locale.ROOT);
+        String[] prefixes = {"https://muse.ai", "https://www.muse.ai"};
+        for (String prefix : prefixes) {
+            if (lower.equals(prefix)) return u;
+            if (lower.startsWith(prefix + "/")
+                    || lower.startsWith(prefix + "?")
+                    || lower.startsWith(prefix + "#")) {
+                return u;
+            }
+        }
+        return home;
+    }
+
     /** Short human label for toasts, e.g. the host or scheme. */
     public static String describe(Uri uri) {
         if (uri == null) return "";

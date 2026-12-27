@@ -25,6 +25,8 @@ final class ApproveAllPolicy {
         NOT_LOADED,    // session could not be loaded (fallback/no slot)
         TIMEOUT,       // page/bridge never became ready in time
         NEEDS_LOGIN,   // session expired, cannot approve
+        GATE_SKIPPED,  // gerbang pra-kirim gagal, dilewati + alasan
+        UNCONFIRMED,   // klik terkirim/kartu terlihat, hilang belum terkonfirmasi
         STOPPED        // user pressed Stop before this account
     }
 
@@ -78,7 +80,7 @@ final class ApproveAllPolicy {
         private boolean stopRequested;
         private final List<String> log = new ArrayList<>();
         private int approved, none, sensitive, notLoaded, timeout,
-                needsLogin, stopped;
+                needsLogin, stopped, gateSkipped, unconfirmed;
 
         Sweep(List<String> orderedIds) {
             this.queue = new ArrayList<>(orderedIds);
@@ -102,6 +104,13 @@ final class ApproveAllPolicy {
 
         String current() {
             return running && index < queue.size() ? queue.get(index) : null;
+        }
+
+        /** Ids not yet processed (current first); protected from eviction. */
+        List<String> remainingIds() {
+            if (!running) return new ArrayList<>();
+            return new ArrayList<>(queue.subList(
+                    Math.min(index, queue.size()), queue.size()));
         }
 
         void requestStop() {
@@ -140,6 +149,8 @@ final class ApproveAllPolicy {
                 case NOT_LOADED: notLoaded++; break;
                 case TIMEOUT: timeout++; break;
                 case NEEDS_LOGIN: needsLogin++; break;
+                case GATE_SKIPPED: gateSkipped++; break;
+                case UNCONFIRMED: unconfirmed++; break;
                 case STOPPED: stopped++; break;
             }
         }
@@ -152,6 +163,8 @@ final class ApproveAllPolicy {
                 case NOT_LOADED: return "sesi belum termuat";
                 case TIMEOUT: return "timeout memuat halaman";
                 case NEEDS_LOGIN: return "perlu login ulang";
+                case GATE_SKIPPED: return "dilewati gerbang pra-kirim";
+                case UNCONFIRMED: return "belum terkonfirmasi hilang";
                 case STOPPED: return "dihentikan";
                 default: return o.name();
             }
@@ -168,10 +181,39 @@ final class ApproveAllPolicy {
             if (notLoaded > 0) parts.add(notLoaded + " belum termuat");
             if (timeout > 0) parts.add(timeout + " timeout");
             if (needsLogin > 0) parts.add(needsLogin + " perlu login");
+            if (gateSkipped > 0) parts.add(gateSkipped + " dilewati gerbang pra-kirim");
+            if (unconfirmed > 0) parts.add(unconfirmed + " belum terkonfirmasi");
             if (stopped > 0) parts.add(stopped + " dihentikan");
             if (parts.isEmpty()) return "Tidak ada akun yang diproses.";
             return String.join(", ", parts) + ".";
         }
+    }
+
+    /**
+     * Honest per-account outcome decision (audit v4.3.0). A Tinjau
+     * (review) click alone is never APPROVED: approval requires a
+     * final-button click AND a later probe showing the card gone.
+     * Returns null to keep polling.
+     */
+    static Outcome decide(boolean sawPending, int finalClicks,
+                          int reviewClicks, boolean pendingNow,
+                          boolean deadlineReached) {
+        if (deadlineReached) {
+            if (sawPending || finalClicks > 0 || reviewClicks > 0) {
+                return Outcome.UNCONFIRMED;
+            }
+            return Outcome.TIMEOUT;
+        }
+        if (pendingNow) return null;
+        if (finalClicks > 0) return Outcome.APPROVED;
+        if (sawPending && reviewClicks > 0) return Outcome.UNCONFIRMED;
+        if (sawPending) return null; // card may reappear; wait/deadline
+        return Outcome.NONE;
+    }
+
+    /** Deadline extension with a hard cap: never past hardDeadline. */
+    static long capDeadline(long now, long current, long hardDeadline) {
+        return Math.min(hardDeadline, Math.max(current, now + 8_000));
     }
 
     private ApproveAllPolicy() { }

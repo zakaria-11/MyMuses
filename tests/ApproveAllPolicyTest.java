@@ -92,6 +92,45 @@ public class ApproveAllPolicyTest {
         check("belum termuat + perlu login jujur",
                 s3.summary().equals("1 belum termuat, 1 perlu login."));
 
+        // Audit v4.3.0: klik Tinjau bukan approved; approved hanya
+        // klik final + kartu hilang terkonfirmasi probe.
+        check("review saja + kartu hilang = unconfirmed",
+                ApproveAllPolicy.decide(true, 0, 1, false, false)
+                        == ApproveAllPolicy.Outcome.UNCONFIRMED);
+        check("klik final + kartu hilang = approved",
+                ApproveAllPolicy.decide(true, 1, 1, false, false)
+                        == ApproveAllPolicy.Outcome.APPROVED);
+        check("klik final tapi kartu masih ada = lanjut poll",
+                ApproveAllPolicy.decide(true, 1, 0, true, false) == null);
+        check("deadline + klik = unconfirmed bukan approved",
+                ApproveAllPolicy.decide(true, 1, 0, true, true)
+                        == ApproveAllPolicy.Outcome.UNCONFIRMED);
+        check("deadline tanpa kartu = timeout",
+                ApproveAllPolicy.decide(false, 0, 0, true, true)
+                        == ApproveAllPolicy.Outcome.TIMEOUT);
+        check("tanpa kartu tanpa klik = none",
+                ApproveAllPolicy.decide(false, 0, 0, false, false)
+                        == ApproveAllPolicy.Outcome.NONE);
+        check("deadline extension kena cap keras",
+                ApproveAllPolicy.capDeadline(100_000, 90_000, 105_000)
+                        == 105_000);
+        check("deadline extension normal +8d",
+                ApproveAllPolicy.capDeadline(100_000, 90_000, 200_000)
+                        == 108_000);
+
+        // Stop: remainingIds untuk proteksi tab + sisa STOPPED.
+        ApproveAllPolicy.Sweep s4 = new ApproveAllPolicy.Sweep(
+                Arrays.asList("a", "b", "c"));
+        s4.start();
+        check("remainingIds current+antrean",
+                s4.remainingIds().equals(Arrays.asList("a", "b", "c")));
+        s4.requestStop();
+        check("stop terdeteksi poll", s4.isStopRequested());
+        s4.recordAndNext("A", ApproveAllPolicy.Outcome.STOPPED);
+        check("setelah stop sweep selesai", !s4.isRunning());
+        check("ringkasan stop jujur",
+                s4.summary().equals("3 dihentikan."));
+
         System.out.println("APPROVE_ALL_POLICY_OK " + passed + " checks");
     }
 }

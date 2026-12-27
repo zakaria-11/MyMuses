@@ -62,6 +62,8 @@ import androidx.core.view.WindowInsetsCompat;
 import androidx.core.view.WindowInsetsControllerCompat;
 import androidx.recyclerview.widget.LinearLayoutManager;
 import androidx.recyclerview.widget.RecyclerView;
+import androidx.recyclerview.widget.DiffUtil;
+import com.google.android.material.badge.BadgeDrawable;
 import androidx.core.widget.NestedScrollView;
 
 import com.google.android.material.button.MaterialButton;
@@ -127,6 +129,23 @@ public class MainActivity extends AppCompatActivity {
     private Ui.Palette pal;
     private String appliedProxy = "";
     private String pendingProxyRule;
+    /** Callback apply proxy: ok hanya bila rule yang diminta
+     *  benar-benar terpasang; rule lain terpasang/gagal = fail
+     *  jujur, tidak pernah lanjut lewat jalur salah (v4.3.1). */
+    private static final class ProxyCallback {
+        final String rule;
+        final Runnable ok;
+        final Runnable fail;
+        ProxyCallback(String rule, Runnable ok, Runnable fail) {
+            this.rule = rule;
+            this.ok = ok;
+            this.fail = fail;
+        }
+    }
+    private final List<ProxyCallback> pendingProxyCallbacks =
+            new ArrayList<>();
+    private final java.util.Set<String> pendingProxyLoadIds =
+            new java.util.HashSet<>();
     private int proxyRequestSeq;
     private final java.util.concurrent.ExecutorService proxyExecutor =
             java.util.concurrent.Executors.newSingleThreadExecutor();
@@ -187,9 +206,26 @@ public class MainActivity extends AppCompatActivity {
     private int warmUpSession;
     private final List<String> warmUpQueue = new ArrayList<>();
     private String warmUpStatus = "";
+    // Progres warming up jujur x/y + akun yang sedang dipanaskan
+    // (ditandai di panelnya, v4.3.0).
+    private int warmUpTotal;
+    private int warmUpDone;
+    private String warmUpCurrentId;
+    // State HUB panel: filter + pencarian tidak mengacaukan
+    // antrean/panaskan/approve-all yang berjalan.
+    private HubPolicy.Filter hubFilter = HubPolicy.Filter.ALL;
+    private String hubSearch = "";
+    private boolean hubAttentionOnly;
+    private HubPanelAdapter hubAdapter;
+    private HubPanelAdapter railAdapter;
+    private boolean teamHubMode = true;
+    private String accountFilter = "Semua";
+    private String promptCategory = "Semua";
+    private long hubLastCheckedAt;
 
     // Browser-screen live views (rebuilt per render).
     private TextView browserStatus;
+    private TextView browserUrl;
     private TextView autoChip;
     private LinearProgressIndicator progressBar;
     private LinearLayout broadcastBar;
@@ -479,16 +515,12 @@ public class MainActivity extends AppCompatActivity {
         super.onTrimMemory(level);
         if (store == null) return;
         if (level < android.content.ComponentCallbacks2.TRIM_MEMORY_RUNNING_LOW) return;
+        // Aturan proteksi SAMA dengan eviction pool (audit v4.3.0):
+        // aktif/bekerja/diskusi/broadcast/approve-all/warm-up/
+        // pending-fill tidak pernah dihancurkan trim.
         List<String> toDrop = new ArrayList<>();
         for (String id : pool.keySet()) {
-            if (id.equals(activeAccountId)) continue;
-            Store.Account a = store.byId(id);
-            if (a != null && "working".equals(a.botState)) continue;
-            if (discussionRunning && (id.equals(discCurrentAccountId)
-                    || id.equals(discAccountAId)
-                    || id.equals(discAccountBId))) continue;
-            if (broadcastIndex >= 0 && broadcastIndex < broadcastQueue.size()
-                    && id.equals(broadcastQueue.get(broadcastIndex))) continue;
+            if (isTabProtected(id)) continue;
             toDrop.add(id);
         }
         if (level < android.content.ComponentCallbacks2.TRIM_MEMORY_RUNNING_CRITICAL
@@ -510,6 +542,7 @@ public class MainActivity extends AppCompatActivity {
      * and the active tab keep running at full priority.
      */
     private void applyTabPowerPolicy() {
+        publishRuntimeState();
         for (Map.Entry<String, WebView> e : pool.entrySet()) {
             Store.Account a = store.byId(e.getKey());
             boolean active = e.getKey().equals(activeAccountId)
@@ -545,6 +578,12 @@ public class MainActivity extends AppCompatActivity {
         }
     }
 
+    /** Terbitkan state runtime satu sumber untuk HUB, rel
+     *  perpindahan, dan gelembung akun: sesi termuat + jumlahnya. */
+    private void publishRuntimeState() {
+        if (store != null) store.setRuntimeLoadedIds(pool.keySet());
+    }
+
     @Override
     protected void onNewIntent(Intent intent) {
         super.onNewIntent(intent);
@@ -555,6 +594,18 @@ public class MainActivity extends AppCompatActivity {
 
     private void handleOpenIntent(Intent intent) {
         if (intent == null) return;
+        // Audit HIGH intent injection: extra internal tanpa token
+        // rahasia app-private diabaikan total, dari app mana pun.
+        boolean hasInternal = intent.hasExtra("panelAction")
+                || intent.hasExtra("openAccountId")
+                || intent.hasExtra("fillText");
+        if (!InternalIntentAuth.shouldHandle(hasInternal,
+                InternalIntentAuth.isValid(this, intent))) {
+            CrashLog.record(this, "intentInjectionBlocked",
+                    new SecurityException(
+                            "extra internal tanpa token valid diabaikan"));
+            return;
+        }
         String panelAction = intent.getStringExtra("panelAction");
         if (panelAction != null) {
             handlePanelAction(panelAction);
@@ -599,8 +650,9 @@ public class MainActivity extends AppCompatActivity {
         if (locked || crashScreenShown) return;
         switch (action) {
             case "approve_all":
-                // Panel sudah konfirmasi dua ketuk.
-                startApproveAll();
+                // Konfirmasi tidak bisa dilewati jalur intent mana
+                // pun, termasuk panel melayang bertoken valid.
+                confirmApproveAll();
                 break;
             case "approve_all_stop":
                 stopApproveAll(true);
@@ -684,7 +736,8 @@ public class MainActivity extends AppCompatActivity {
             ImageView iv = new ImageView(this);
             iv.setImageBitmap(bmp);
             iv.setScaleType(ImageView.ScaleType.CENTER_CROP);
-            if (store.wallpaperBlur() && Build.VERSION.SDK_INT >= 31) {
+            if (store.wallpaperBlur() && !store.reduceAnimations()
+                    && Build.VERSION.SDK_INT >= 31) {
                 iv.setRenderEffect(android.graphics.RenderEffect.createBlurEffect(
                         28f, 28f, android.graphics.Shader.TileMode.CLAMP));
             }
@@ -765,6 +818,7 @@ public class MainActivity extends AppCompatActivity {
         // accounts while we were away; reload before any save here
         // can overwrite it. Runtime status is preserved across the
         // reload because it is not persisted as truth.
+        String beforeReload = accountsSignature();
         Map<String, String[]> runtime = new LinkedHashMap<>();
         for (Store.Account a : store.accounts) {
             runtime.put(a.id, new String[]{a.botState, a.authState, a.lastUrl});
@@ -796,6 +850,13 @@ public class MainActivity extends AppCompatActivity {
         // M1: resuming everything must not undo the idle-tab pause.
         applyTabPowerPolicy();
         refreshAutoChip();
+        // Reload tanpa render = UI basi/ghost toggle (audit v4.3.0):
+        // render ulang hanya bila data akun benar-benar berubah di
+        // luar (bubble), dan tidak saat terkunci.
+        if (!locked && !beforeReload.equals(accountsSignature())) {
+            render();
+        }
+        handler.post(this::processPendingOpens);
         // Flush cookies so a process kill does not lose fresh logins.
         try { CookieManager.getInstance().flush(); } catch (Throwable ignored) { }
     }
@@ -808,6 +869,19 @@ public class MainActivity extends AppCompatActivity {
         autoChip.setTextColor(autoOn ? pal.onAccent : pal.muted);
         autoChip.setBackground(Ui.rounded(
                 autoOn ? pal.accent : pal.surfaceAlt, pal.border, 20, this));
+    }
+
+    private String accountsSignature() {
+        StringBuilder sb = new StringBuilder();
+        for (Store.Account a : store.accounts) {
+            sb.append(a.id).append('|').append(a.name).append('|')
+                    .append(a.autoApprove).append(a.autoApproveMode)
+                    .append(a.autoChoiceMode).append(a.autoContinue)
+                    .append(a.autoRetry).append(a.guardSensitive)
+                    .append(a.webPermissionMode).append(a.pinned)
+                    .append(a.proxyEnabled).append(';');
+        }
+        return sb.toString();
     }
 
     @Override
@@ -872,38 +946,47 @@ public class MainActivity extends AppCompatActivity {
         }
         for (WebView wv : pool.values()) destroyWebView(wv);
         pool.clear();
+        publishRuntimeState();
         super.onDestroy();
     }
 
     @Override
     public void onBackPressed() {
-        if (crashScreenShown) { finish(); return; }
-        if (locked) return;
-        if (overlayRoot != null) {
-            if (overlayWebView != null && overlayWebView.canGoBack()) {
-                overlayWebView.goBack();
-            } else {
-                closeOverlay();
-            }
-            return;
+        // Bug Aja v4.3.0: kembali dari layar akun harus ke menu
+        // My Muses (HUB), bukan mundur riwayat chat WebView.
+        // Riwayat web hanya lewat toolbar pill Web.
+        BackPolicy.Screen bs;
+        switch (screen) {
+            case TEAM: bs = BackPolicy.Screen.TEAM; break;
+            case PROMPTS: bs = BackPolicy.Screen.PROMPTS; break;
+            case SETTINGS: bs = BackPolicy.Screen.SETTINGS; break;
+            case BROWSER: bs = BackPolicy.Screen.BROWSER; break;
+            default: bs = BackPolicy.Screen.ACCOUNTS; break;
         }
-        if (screen == Screen.BROWSER) {
-            WebView wv = pool.get(activeAccountId);
-            if (findBar != null && findBar.getVisibility() == View.VISIBLE) {
-                hideFindBar();
-                return;
-            }
-            if (wv != null && wv.canGoBack()) { wv.goBack(); return; }
-            screen = Screen.ACCOUNTS;
-            render();
-            return;
+        BackPolicy.Decision d = BackPolicy.decide(
+                crashScreenShown, locked, overlayRoot != null,
+                findBar != null
+                        && findBar.getVisibility() == View.VISIBLE,
+                bs, teamHubMode);
+        switch (d) {
+            case FINISH_CRASH: finish(); break;
+            case IGNORE_LOCKED: break;
+            case CLOSE_OVERLAY: closeOverlay(); break;
+            case CLOSE_FIND: hideFindBar(); break;
+            case TO_HUB:
+                screen = Screen.TEAM;
+                teamHubMode = true;
+                render();
+                break;
+            case TO_ACCOUNTS:
+                screen = Screen.ACCOUNTS;
+                render();
+                break;
+            case EXIT:
+            default:
+                super.onBackPressed();
+                break;
         }
-        if (screen != Screen.ACCOUNTS) {
-            screen = Screen.ACCOUNTS;
-            render();
-            return;
-        }
-        super.onBackPressed();
     }
 
     // ------------------------------------------------------------------
@@ -1063,7 +1146,7 @@ public class MainActivity extends AppCompatActivity {
         // dibuat sekali di onCreate dan tidak pernah ditugaskan ulang
         // ke descendant; render hanya mengganti isi content.
         content.removeAllViews();
-        bottomNav.setVisibility(screen == Screen.BROWSER ? View.GONE : View.VISIBLE);
+        bottomNav.setVisibility(View.VISIBLE);
         refreshBottomNav();
         View screenView;
         switch (screen) {
@@ -1103,8 +1186,26 @@ public class MainActivity extends AppCompatActivity {
             else if (id == R.id.nav_team) screen = Screen.TEAM;
             else if (id == R.id.nav_prompts) screen = Screen.PROMPTS;
             else if (id == R.id.nav_settings) screen = Screen.SETTINGS;
+            else if (id == R.id.nav_web) {
+                String target = activeAccountId != null
+                        ? activeAccountId : store.lastAccountId();
+                if (target != null && store.byId(target) != null) {
+                    if (screen != Screen.BROWSER
+                            || !target.equals(activeAccountId)) {
+                        openAccount(target);
+                    }
+                } else {
+                    toast("Belum ada akun — tambah dulu di tab Akun");
+                    screen = Screen.ACCOUNTS;
+                    render();
+                }
+                return true;
+            }
             else return false;
             render();
+            if (screen == Screen.TEAM) {
+                handler.post(this::processPendingOpens);
+            }
             return true;
         });
         return nav;
@@ -1129,6 +1230,7 @@ public class MainActivity extends AppCompatActivity {
             case TEAM: id = R.id.nav_team; break;
             case PROMPTS: id = R.id.nav_prompts; break;
             case SETTINGS: id = R.id.nav_settings; break;
+            case BROWSER: id = R.id.nav_web; break;
             default: id = R.id.nav_accounts; break;
         }
         if (bottomNav.getSelectedItemId() != id) {
@@ -1136,6 +1238,30 @@ public class MainActivity extends AppCompatActivity {
             bottomNav.setSelectedItemId(id);
             navSyncing = false;
         }
+        // Badge perhatian tab Akun (sinyal nyata saja).
+        try {
+            int attention = hubAttentionCount(hubPanels());
+            if (attention > 0) {
+                BadgeDrawable badge = bottomNav.getOrCreateBadge(
+                        R.id.nav_accounts);
+                badge.setNumber(attention);
+                badge.setBackgroundColor(pal.danger);
+                badge.setBadgeTextColor(0xFFFFFFFF);
+                badge.setVisible(true);
+            } else {
+                bottomNav.removeBadge(R.id.nav_accounts);
+            }
+        } catch (Throwable ignored) { }
+        // Long-press tab Akun = switcher cepat.
+        bottomNav.post(() -> {
+            View item = bottomNav.findViewById(R.id.nav_accounts);
+            if (item != null) {
+                item.setOnLongClickListener(v -> {
+                    showAccountPicker();
+                    return true;
+                });
+            }
+        });
     }
 
     /**
@@ -1217,7 +1343,7 @@ public class MainActivity extends AppCompatActivity {
             setCardBackgroundColor(pal.surface);
             setStrokeColor(pal.border);
             setStrokeWidth(Math.max(1, Ui.dp(MainActivity.this, 1)));
-            setRadius(Ui.dp(MainActivity.this, 14));
+            setRadius(Ui.dp(MainActivity.this, 18));
             setCardElevation(0);
             inner = Ui.column(MainActivity.this);
             inner.setPadding(Ui.dp(MainActivity.this, 14),
@@ -1401,7 +1527,9 @@ public class MainActivity extends AppCompatActivity {
     private void showLockScreenInternal() {
         if (lockRoot != null) return;
         FrameLayout lock = new FrameLayout(this);
-        lock.setBackgroundColor(pal.bg);
+        // Paksa opaque: palette bisa alpha (wallpaper) dan layar PIN
+        // tidak boleh translusen memperlihatkan akun di belakangnya.
+        lock.setBackgroundColor(opaque(pal.bg));
         lock.setClickable(true);
         lock.setFilterTouchesWhenObscured(true);
         LinearLayout col = Ui.column(this);
@@ -1457,10 +1585,27 @@ public class MainActivity extends AppCompatActivity {
         lock.addView(col, new FrameLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT,
                 Gravity.CENTER));
-        lockRoot = lock;
         applySystemBarInsets(lock);
-        attach(rootFrame, lock, new FrameLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
+        // Audit v4.3.1: hasil attach DIPERIKSA. Bila layar PIN
+        // gagal terpasang, akun di belakangnya tidak boleh
+        // terlihat/terketuk: gagal jujur ke layar error polos
+        // (locked tetap true), bukan layar kosong/macet dan
+        // bukan PIN yang diam-diam terlewati.
+        boolean attached = attach(rootFrame, lock,
+                new FrameLayout.LayoutParams(
+                        ViewGroup.LayoutParams.MATCH_PARENT,
+                        ViewGroup.LayoutParams.MATCH_PARENT));
+        if (!attached || lock.getParent() != rootFrame) {
+            lockRoot = null;
+            locked = true;
+            IllegalStateException e = new IllegalStateException(
+                    "Layar PIN gagal terpasang ke rootFrame");
+            CrashLog.record(this, "showLockScreen/attach", e);
+            showCrashScreen(CrashLog.format(
+                    "showLockScreen/attach", e));
+            return;
+        }
+        lockRoot = lock;
         pin.requestFocus();
     }
 
@@ -1486,211 +1631,290 @@ public class MainActivity extends AppCompatActivity {
         return pal.muted;
     }
 
+    private View metricCell(String label, String value, float fraction) {
+        LinearLayout cell = Ui.column(this);
+        cell.setBackground(Ui.rounded(pal.surface, pal.border, 16, this));
+        cell.setPadding(Ui.dp(this, 12), Ui.dp(this, 10),
+                Ui.dp(this, 12), Ui.dp(this, 10));
+        TextView lab = Ui.text(this, label.toUpperCase(Locale.ROOT),
+                10, pal.muted, true);
+        cell.addView(lab);
+        cell.addView(Ui.text(this, value, 20, pal.text, true));
+        if (fraction >= 0) {
+            LinearLayout barBg = Ui.row(this);
+            barBg.setBackground(Ui.rounded(pal.surfaceAlt, 0, 6, this));
+            int pct = Math.max(0, Math.min(100,
+                    Math.round(fraction * 100)));
+            View fill = new View(this);
+            fill.setBackground(Ui.rounded(pal.accent, 0, 6, this));
+            barBg.addView(fill, new LinearLayout.LayoutParams(
+                    0, Ui.dp(this, 6), Math.max(0, pct)));
+            View rest = new View(this);
+            barBg.addView(rest, new LinearLayout.LayoutParams(
+                    0, Ui.dp(this, 6), Math.max(0, 100 - pct)));
+            LinearLayout.LayoutParams blp = Ui.matchWrap();
+            blp.topMargin = Ui.dp(this, 6);
+            barBg.setLayoutParams(blp);
+            cell.addView(barBg);
+        }
+        return cell;
+    }
+
     private View renderAccounts() {
         LinearLayout col = Ui.column(this);
+        List<HubPolicy.Panel> panels = hubPanels();
+        HubPolicy.Counts counts = HubPolicy.counts(panels);
+        int attention = counts.pending + counts.needsLogin;
+        int sehat = Math.max(0, counts.total - attention);
 
-        TextView title = Ui.text(this, "My Muses", 24, pal.text, true);
-        col.addView(title);
-        View accentBar = new View(this);
-        android.graphics.drawable.GradientDrawable grad =
-                new android.graphics.drawable.GradientDrawable(
-                        android.graphics.drawable.GradientDrawable.Orientation.LEFT_RIGHT,
-                        new int[]{pal.accent, pal.accent2});
-        grad.setCornerRadius(Ui.dp(this, 3));
-        accentBar.setBackground(grad);
-        LinearLayout.LayoutParams abLp = new LinearLayout.LayoutParams(
-                Ui.dp(this, 72), Ui.dp(this, 5));
-        abLp.topMargin = Ui.dp(this, 6);
-        abLp.bottomMargin = Ui.dp(this, 4);
-        accentBar.setLayoutParams(abLp);
-        col.addView(accentBar);
+        // Header dashboard + avatar akun aktif.
+        LinearLayout header = Ui.row(this);
+        LinearLayout titles = Ui.column(this);
+        titles.addView(Ui.text(this, "My Muses", 24, pal.text, true));
+        titles.addView(Ui.text(this, "Pusat pemantauan akun",
+                13, pal.muted, false));
+        header.addView(titles, Ui.weight());
+        Store.Account identity = identityAccount();
+        if (identity != null) {
+            View av = ringAvatar(identity, 36);
+            av.setOnClickListener(v -> showAccountPicker());
+            header.addView(av);
+        }
+        col.addView(header);
         String isolation = multiProfile
                 ? "Isolasi profil aktif — tiap akun punya sesi sendiri."
-                : "Mode kompatibilitas — WebView HP ini tidak mendukung isolasi profil, "
-                        + "sesi disimpan bergantian secara terenkripsi.";
-        TextView sub = Ui.text(this, isolation, 13, pal.muted, false);
-        sub.setPadding(0, Ui.dp(this, 4), 0, Ui.dp(this, 6));
+                : "Mode kompatibilitas — sesi disimpan bergantian "
+                        + "secara terenkripsi.";
+        TextView sub = Ui.text(this, isolation, 12, pal.muted, false);
+        sub.setPadding(0, Ui.dp(this, 6), 0, Ui.dp(this, 10));
         col.addView(sub);
 
-        int automationAccounts = 0;
-        for (Store.Account acc : store.accounts) {
-            if (anyAutomation(acc)) automationAccounts++;
-        }
-        if (automationAccounts > 0) {
-            LinearLayout banner = Ui.row(this);
-            banner.setBackground(Ui.rounded(pal.surfaceAlt, pal.border, 12, this));
-            banner.setPadding(Ui.dp(this, 12), Ui.dp(this, 10),
-                    Ui.dp(this, 12), Ui.dp(this, 10));
-            TextView bt = Ui.text(this,
-                    "⚡ Otomasi aktif di " + automationAccounts + " akun · "
-                            + "izin " + store.autoApproveCount() + "x · "
-                            + "pilihan " + store.counter("autoChoiceCount") + "x. "
-                            + "Atur per akun lewat menu ⋮ tiap akun.",
-                    13, pal.text, false);
-            banner.addView(bt, Ui.weight());
-            banner.setOnClickListener(v -> { screen = Screen.SETTINGS; render(); });
-            LinearLayout.LayoutParams blp = Ui.matchWrap();
-            blp.bottomMargin = Ui.dp(this, 12);
-            banner.setLayoutParams(blp);
-            col.addView(banner);
-        }
-
+        // SearchBar pill.
         if (!store.accounts.isEmpty()) {
-            TextInputEditText search = input("Cari nama akun atau catatan…", accountSearch, false);
+            TextInputEditText search = input("Cari akun…",
+                    accountSearch, false);
             search.setSingleLine(true);
+            search.setBackground(Ui.rounded(pal.surfaceAlt,
+                    pal.border, 24, this));
+            search.setTag("accountSearch");
             search.addTextChangedListener(new android.text.TextWatcher() {
-                public void beforeTextChanged(CharSequence s, int a, int b, int c) { }
-                public void onTextChanged(CharSequence s, int a, int b, int c) { }
+                public void beforeTextChanged(CharSequence s, int a,
+                                              int b, int c) { }
+                public void onTextChanged(CharSequence s, int a,
+                                          int b, int c) { }
                 public void afterTextChanged(android.text.Editable s) {
                     String q = s.toString();
                     if (!q.equals(accountSearch)) {
                         accountSearch = q;
-                        // Re-render list only, keeping focus in the search box.
                         handler.post(() -> {
-                            if (screen == Screen.ACCOUNTS && overlayRoot == null) {
+                            if (screen == Screen.ACCOUNTS
+                                    && overlayRoot == null) {
                                 int sel = search.getSelectionStart();
                                 render();
-                                // Focus returns to the new search field via tag lookup.
-                                View v = content.findViewWithTag("accountSearch");
+                                View v = content.findViewWithTag(
+                                        "accountSearch");
                                 if (v instanceof TextInputEditText) {
-                                    TextInputEditText e = (TextInputEditText) v;
+                                    TextInputEditText e =
+                                            (TextInputEditText) v;
                                     e.requestFocus();
-                                    e.setSelection(Math.min(sel, e.getText().length()));
+                                    e.setSelection(Math.min(sel,
+                                            e.getText().length()));
                                 }
                             }
                         });
                     }
                 }
             });
-            search.setTag("accountSearch");
             col.addView(search);
         }
 
-        List<Store.Account> visible = new ArrayList<>();
-        String q = accountSearch.trim().toLowerCase(Locale.ROOT);
-        for (Store.Account a : store.accounts) {
-            if (q.isEmpty()
-                    || a.name.toLowerCase(Locale.ROOT).contains(q)
-                    || a.note.toLowerCase(Locale.ROOT).contains(q)) {
-                visible.add(a);
-            }
+        // Kartu vonis perhatian (sinyal nyata, nol tidak disembunyikan).
+        CardLayout verdict = card();
+        verdict.addView(Ui.text(this, attention == 0
+                        ? "Semua akun sehat"
+                        : attention + " akun perlu perhatian",
+                18, attention == 0 ? pal.ok
+                        : counts.needsLogin > 0 ? pal.danger : pal.warn,
+                true));
+        LinearLayout chips = Ui.row(this);
+        chips.setPadding(0, Ui.dp(this, 8), 0, 0);
+        chips.addView(smallChip("Sehat " + sehat,
+                sehat == 0 ? pal.muted : pal.ok, pal.surfaceAlt));
+        chips.addView(smallChip("Perhatian " + counts.pending,
+                counts.pending == 0 ? pal.muted : pal.warn,
+                pal.surfaceAlt));
+        chips.addView(smallChip("Kritis " + counts.needsLogin,
+                counts.needsLogin == 0 ? pal.muted : pal.danger,
+                pal.surfaceAlt));
+        verdict.addView(chips);
+        TextView cap = Ui.text(this, hubLastCheckedAt > 0
+                        ? "Terakhir dicek " + Ui.relativeTime(hubLastCheckedAt)
+                        : "Belum ada sinyal sesi masuk",
+                11, pal.muted, false);
+        cap.setPadding(0, Ui.dp(this, 8), 0, 0);
+        verdict.addView(cap);
+        if (attention > 0) {
+            MaterialButton fix = primaryButton("Perbaiki penyaring");
+            LinearLayout.LayoutParams flp = Ui.matchWrap();
+            flp.topMargin = Ui.dp(this, 10);
+            fix.setLayoutParams(flp);
+            fix.setOnClickListener(v -> {
+                accountFilter = "Perhatian";
+                render();
+            });
+            verdict.addView(fix);
         }
-        Collections.sort(visible, (x, y) -> {
-            if (x.pinned != y.pinned) return x.pinned ? -1 : 1;
-            return Long.compare(y.lastActiveAt, x.lastActiveAt);
+        col.addView(verdict);
+
+        // Grid 6 metrik jujur, 2 kolom.
+        int automationAccounts = 0;
+        int proxyAccounts = 0;
+        for (Store.Account acc : store.accounts) {
+            if (anyAutomation(acc)) automationAccounts++;
+            if (acc.proxyEnabled) proxyAccounts++;
+        }
+        int total = Math.max(1, counts.total);
+        String[][] metrics = {
+                {"Akun aktif", counts.online + "/" + counts.total, "-1"},
+                {"Sesi hangat", pool.size() + "/" + effectiveMaxWarm(),
+                        String.valueOf((float) pool.size()
+                                / Math.max(1, effectiveMaxWarm()))},
+                {"Otomasi aktif", automationAccounts + "/" + counts.total,
+                        String.valueOf((float) automationAccounts / total)},
+                {"Perlu login", String.valueOf(counts.needsLogin), "-1"},
+                {"Unduhan", String.valueOf(store.counter("downloadCount")),
+                        "-1"},
+                {"Proxy", proxyAccounts + " akun"
+                        + (store.globalProxyEnabled() ? " + global" : ""),
+                        "-1"},
+        };
+        for (int i = 0; i < metrics.length; i += 2) {
+            LinearLayout row = Ui.row(this);
+            for (int j = i; j < Math.min(i + 2, metrics.length); j++) {
+                View cell = metricCell(metrics[j][0], metrics[j][1],
+                        Float.parseFloat(metrics[j][2]));
+                LinearLayout.LayoutParams lp = Ui.weight();
+                lp.bottomMargin = Ui.dp(this, 8);
+                if (j > i) lp.leftMargin = Ui.dp(this, 8);
+                cell.setLayoutParams(lp);
+                row.addView(cell);
+            }
+            col.addView(row);
+        }
+
+        // Chip filter dashboard.
+        String[] filters = {"Semua", "Sehat", "Perhatian", "Otomasi",
+                "Proxy", "Ter-pin"};
+        LinearLayout chipRow = Ui.row(this);
+        for (String f : filters) {
+            boolean selected = f.equals(accountFilter);
+            TextView chip = Ui.text(this, f, 13,
+                    selected ? pal.onAccent : pal.text, selected);
+            chip.setBackground(Ui.rounded(
+                    selected ? pal.accent : pal.surfaceAlt,
+                    pal.border, 20, this));
+            chip.setPadding(Ui.dp(this, 14), Ui.dp(this, 8),
+                    Ui.dp(this, 14), Ui.dp(this, 8));
+            LinearLayout.LayoutParams lp = Ui.wrapWrap();
+            lp.rightMargin = Ui.dp(this, 8);
+            chip.setLayoutParams(lp);
+            chip.setOnClickListener(v -> {
+                accountFilter = f;
+                render();
+            });
+            chipRow.addView(chip);
+        }
+        android.widget.HorizontalScrollView chipScroll =
+                new android.widget.HorizontalScrollView(this);
+        chipScroll.setHorizontalScrollBarEnabled(false);
+        chipScroll.addView(chipRow);
+        LinearLayout.LayoutParams cslp = Ui.matchWrap();
+        cslp.topMargin = Ui.dp(this, 4);
+        cslp.bottomMargin = Ui.dp(this, 10);
+        chipScroll.setLayoutParams(cslp);
+        col.addView(chipScroll);
+
+        List<HubPolicy.Panel> filtered = new ArrayList<>();
+        for (HubPolicy.Panel p : panels) {
+            Store.Account a = store.byId(p.id);
+            if (a == null) continue;
+            boolean keep;
+            switch (accountFilter) {
+                case "Sehat":
+                    keep = p.status() != HubPolicy.Status.PENDING
+                            && p.status() != HubPolicy.Status.NEEDS_LOGIN;
+                    break;
+                case "Perhatian":
+                    keep = p.status() == HubPolicy.Status.PENDING
+                            || p.status() == HubPolicy.Status.NEEDS_LOGIN;
+                    break;
+                case "Otomasi": keep = p.automationOn; break;
+                case "Proxy":
+                    keep = a.proxyEnabled || store.globalProxyEnabled();
+                    break;
+                case "Ter-pin": keep = a.pinned; break;
+                default: keep = true; break;
+            }
+            if (keep) filtered.add(p);
+        }
+        List<HubPolicy.Panel> visible = HubPolicy.visible(
+                filtered, HubPolicy.Filter.ALL, accountSearch);
+        // Ter-pin tetap di atas dalam grup status yang sama.
+        visible.sort((x, y) -> {
+            Store.Account ax = store.byId(x.id);
+            Store.Account ay = store.byId(y.id);
+            boolean px = ax != null && ax.pinned;
+            boolean py = ay != null && ay.pinned;
+            if (px != py) return px ? -1 : 1;
+            return 0;
         });
 
         if (store.accounts.isEmpty()) {
             CardLayout empty = card();
-            empty.addView(Ui.text(this, "Belum ada akun", 17, pal.text, true));
+            empty.addView(Ui.text(this, "Belum ada akun",
+                    17, pal.text, true));
             TextView steps = Ui.text(this,
                     "1. Tambah akun dengan nama bebas (mis. Muse 1).\n"
                             + "2. Login sekali di tab akun itu.\n"
-                            + "3. Pindah akun kapan saja — sesi tiap akun tersimpan terpisah, "
-                            + "tidak perlu login ulang.",
+                            + "3. Pindah akun kapan saja — sesi tiap akun "
+                            + "tersimpan terpisah, tidak perlu login ulang.",
                     14, pal.muted, false);
             steps.setPadding(0, Ui.dp(this, 8), 0, 0);
             steps.setLineSpacing(0, 1.25f);
             empty.addView(steps);
             col.addView(empty);
         } else if (visible.isEmpty()) {
-            col.addView(Ui.text(this, "Tidak ada akun yang cocok dengan pencarian.",
+            col.addView(Ui.text(this,
+                    "Tidak ada akun pada penyaring ini.",
                     14, pal.muted, false));
+        } else {
+            RecyclerView list = new RecyclerView(this);
+            list.setLayoutManager(new LinearLayoutManager(this));
+            list.setNestedScrollingEnabled(false);
+            HubPanelAdapter adapter =
+                    new HubPanelAdapter(HubPanelAdapter.MODE_ACCOUNT);
+            list.setAdapter(adapter);
+            adapter.submit(visible);
+            col.addView(list, Ui.matchWrap());
         }
+        col.addView(Ui.spacer(this, 72));
 
-        if (!visible.isEmpty()) {
-            RecyclerView accountList = new RecyclerView(this);
-            accountList.setLayoutManager(new LinearLayoutManager(this));
-            accountList.setNestedScrollingEnabled(false);
-            accountList.setAdapter(new AccountAdapter(visible));
-            col.addView(accountList, Ui.matchWrap());
-        }
-
-        MaterialButton add = primaryButton("+  Tambah Akun");
-        add.setLayoutParams(Ui.matchWrap());
-        add.setOnClickListener(v -> showAccountDialog(null));
-        col.addView(add);
-
-        return scrollPage(col);
+        FrameLayout root = new FrameLayout(this);
+        attach(root, scrollPage(col));
+        MaterialButton fab = primaryButton("+  Akun");
+        fab.setElevation(Ui.dp(this, 8));
+        FrameLayout.LayoutParams fabLp = new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT);
+        fabLp.gravity = Gravity.BOTTOM | Gravity.END;
+        fabLp.rightMargin = Ui.dp(this, 16);
+        fabLp.bottomMargin = Ui.dp(this, 16);
+        fab.setLayoutParams(fabLp);
+        fab.setOnClickListener(v -> showAccountDialog(null));
+        attach(root, fab);
+        return root;
     }
 
-    /** Daftar akun: RecyclerView standar, kartu dibangun accountCard(). */
-    private final class AccountAdapter
-            extends RecyclerView.Adapter<AccountAdapter.Holder> {
-        private final List<Store.Account> items;
-
-        AccountAdapter(List<Store.Account> items) { this.items = items; }
-
-        final class Holder extends RecyclerView.ViewHolder {
-            Holder(View itemView) { super(itemView); }
-        }
-
-        @Override
-        public Holder onCreateViewHolder(ViewGroup parent, int viewType) {
-            FrameLayout host = new FrameLayout(MainActivity.this);
-            host.setLayoutParams(new RecyclerView.LayoutParams(
-                    ViewGroup.LayoutParams.MATCH_PARENT,
-                    ViewGroup.LayoutParams.WRAP_CONTENT));
-            return new Holder(host);
-        }
-
-        @Override
-        public void onBindViewHolder(Holder holder, int position) {
-            FrameLayout host = (FrameLayout) holder.itemView;
-            host.removeAllViews();
-            attach(host, accountCard(items.get(position)));
-        }
-
-        @Override
-        public int getItemCount() { return items.size(); }
-    }
-
-    private View accountCard(Store.Account a) {
-        CardLayout c = card();
-        LinearLayout row = Ui.row(this);
-        row.addView(Ui.avatar(this, a.name, a.color, 46));
-
-        LinearLayout texts = Ui.column(this);
-        texts.setPadding(Ui.dp(this, 12), 0, Ui.dp(this, 8), 0);
-        LinearLayout nameRow = Ui.row(this);
-        nameRow.addView(Ui.text(this, a.name, 16, pal.text, true));
-        if (a.pinned) {
-            TextView pin = Ui.text(this, "  📌", 12, pal.muted, false);
-            nameRow.addView(pin);
-        }
-        if (pool.containsKey(a.id)) {
-            TextView warm = Ui.text(this, "  ● aktif", 11, pal.ok, false);
-            nameRow.addView(warm);
-        }
-        texts.addView(nameRow);
-
-        LinearLayout statusRow = Ui.row(this);
-        View dot = new View(this);
-        int dotSize = Ui.dp(this, 8);
-        LinearLayout.LayoutParams dlp = new LinearLayout.LayoutParams(dotSize, dotSize);
-        dlp.rightMargin = Ui.dp(this, 6);
-        dot.setLayoutParams(dlp);
-        dot.setBackground(Ui.circle(statusColor(a)));
-        statusRow.addView(dot);
-        String detail = statusText(a) + " · " + Ui.relativeTime(a.lastActiveAt);
-        if (!a.note.isEmpty()) detail = a.note + " · " + detail;
-        statusRow.addView(Ui.text(this, detail, 13, pal.muted, false));
-        texts.addView(statusRow);
-        if (anyAutomation(a)) {
-            TextView auto = Ui.text(this, "⚡ " + automationSummary(a), 12, pal.accent, false);
-            auto.setPadding(0, Ui.dp(this, 2), 0, 0);
-            texts.addView(auto);
-        }
-        row.addView(texts, Ui.weight());
-
-        TextView menu = Ui.text(this, "⋮", 22, pal.muted, true);
-        menu.setPadding(Ui.dp(this, 10), Ui.dp(this, 6), Ui.dp(this, 4), Ui.dp(this, 6));
-        menu.setOnClickListener(v -> showAccountMenu(v, a));
-        row.addView(menu);
-        c.addView(row);
-        c.setOnClickListener(v -> openAccount(a.id));
-        return c;
-    }
 
     private void showAccountMenu(View anchor, Store.Account a) {
         PopupMenu menu = new PopupMenu(this, anchor);
@@ -2090,13 +2314,47 @@ public class MainActivity extends AppCompatActivity {
         LinearLayout col = Ui.column(this);
         col.addView(Ui.text(this, "Prompt Cepat", 24, pal.text, true));
         TextView sub = Ui.text(this,
-                "Ketuk prompt untuk mengisinya ke kolom chat akun terakhir. "
+                "Ketuk prompt untuk memilih akun tujuan. "
                         + "Prompt tidak terkirim otomatis — kamu yang menekan Kirim.",
                 13, pal.muted, false);
-        sub.setPadding(0, Ui.dp(this, 4), 0, Ui.dp(this, 14));
+        sub.setPadding(0, Ui.dp(this, 4), 0, Ui.dp(this, 12));
         col.addView(sub);
+        col.addView(identityBar());
+        // Chip kategori nyata dari prompt yang ada.
+        java.util.LinkedHashSet<String> cats = new java.util.LinkedHashSet<>();
+        cats.add("Semua");
+        for (Store.Prompt pr : store.prompts) cats.add(pr.category);
+        LinearLayout chipRow = Ui.row(this);
+        for (String cat : cats) {
+            boolean selected = cat.equals(promptCategory);
+            TextView chip = Ui.text(this, cat, 13,
+                    selected ? pal.onAccent : pal.text, selected);
+            chip.setBackground(Ui.rounded(
+                    selected ? pal.accent : pal.surfaceAlt,
+                    pal.border, 20, this));
+            chip.setPadding(Ui.dp(this, 14), Ui.dp(this, 8),
+                    Ui.dp(this, 14), Ui.dp(this, 8));
+            LinearLayout.LayoutParams lp = Ui.wrapWrap();
+            lp.rightMargin = Ui.dp(this, 8);
+            chip.setLayoutParams(lp);
+            chip.setOnClickListener(v -> {
+                promptCategory = cat;
+                render();
+            });
+            chipRow.addView(chip);
+        }
+        android.widget.HorizontalScrollView chipScroll =
+                new android.widget.HorizontalScrollView(this);
+        chipScroll.setHorizontalScrollBarEnabled(false);
+        chipScroll.addView(chipRow);
+        LinearLayout.LayoutParams cslp = Ui.matchWrap();
+        cslp.bottomMargin = Ui.dp(this, 12);
+        chipScroll.setLayoutParams(cslp);
+        col.addView(chipScroll);
 
         for (Store.Prompt p : store.prompts) {
+            if (!"Semua".equals(promptCategory)
+                    && !promptCategory.equals(p.category)) continue;
             CardLayout c = card();
             LinearLayout row = Ui.row(this);
             LinearLayout texts = Ui.column(this);
@@ -2106,6 +2364,19 @@ public class MainActivity extends AppCompatActivity {
             TextView pv = Ui.text(this, preview, 13, pal.muted, false);
             pv.setPadding(0, Ui.dp(this, 4), 0, 0);
             texts.addView(pv);
+            LinearLayout meta = Ui.row(this);
+            meta.setPadding(0, Ui.dp(this, 6), 0, 0);
+            meta.addView(smallChip(p.category, pal.text, pal.surfaceAlt));
+            java.util.regex.Matcher vm = java.util.regex.Pattern
+                    .compile("\\{([^{}]{1,40})\\}").matcher(p.body);
+            java.util.LinkedHashSet<String> vars =
+                    new java.util.LinkedHashSet<>();
+            while (vm.find()) vars.add(vm.group(1));
+            for (String var : vars) {
+                meta.addView(smallChip("{" + var + "}",
+                        pal.onAccent, pal.accent2));
+            }
+            texts.addView(meta);
             row.addView(texts, Ui.weight());
             TextView menu = Ui.text(this, "⋮", 22, pal.muted, true);
             menu.setPadding(Ui.dp(this, 10), Ui.dp(this, 6), Ui.dp(this, 4), Ui.dp(this, 6));
@@ -2131,7 +2402,7 @@ public class MainActivity extends AppCompatActivity {
             });
             row.addView(menu);
             c.addView(row);
-            c.setOnClickListener(v -> usePrompt(p));
+            c.setOnClickListener(v -> showPromptSendSheet(p));
             col.addView(c);
         }
 
@@ -2146,6 +2417,67 @@ public class MainActivity extends AppCompatActivity {
         col.addView(broadcast);
 
         return scrollPage(col);
+    }
+
+    /** Sheet Kirim ke akun: status tiap akun terlihat, tombol
+     *  menyebut nama tujuan. */
+    private void showPromptSendSheet(Store.Prompt p) {
+        if (store.accounts.isEmpty()) {
+            toast("Tambah akun dulu di tab Akun");
+            return;
+        }
+        LinearLayout col = Ui.column(this);
+        col.setPadding(Ui.dp(this, 16), Ui.dp(this, 8),
+                Ui.dp(this, 16), Ui.dp(this, 8));
+        col.addView(Ui.text(this, p.title, 15, pal.text, true));
+        TextView hint = Ui.text(this,
+                "Prompt diisi ke kolom chat akun tujuan, tidak "
+                        + "terkirim otomatis.",
+                12, pal.muted, false);
+        hint.setPadding(0, Ui.dp(this, 4), 0, Ui.dp(this, 10));
+        col.addView(hint);
+        final AlertDialog[] holder = new AlertDialog[1];
+        for (HubPolicy.Panel panel : HubPolicy.visible(
+                hubPanels(), HubPolicy.Filter.ALL, "")) {
+            Store.Account a = store.byId(panel.id);
+            if (a == null) continue;
+            LinearLayout row = Ui.row(this);
+            row.setBackground(Ui.rounded(pal.surface, pal.border,
+                    14, this));
+            row.setPadding(Ui.dp(this, 10), Ui.dp(this, 8),
+                    Ui.dp(this, 10), Ui.dp(this, 8));
+            row.addView(ringAvatar(a, 30));
+            LinearLayout texts = Ui.column(this);
+            texts.setPadding(Ui.dp(this, 10), 0, Ui.dp(this, 6), 0);
+            texts.addView(Ui.text(this, a.name, 14, pal.text, true));
+            texts.addView(Ui.text(this, panel.statusLabel(), 12,
+                    panelStatusColor(panel), false));
+            row.addView(texts, Ui.weight());
+            MaterialButton send = primaryButton("Kirim ke " + a.name);
+            send.setOnClickListener(v -> {
+                if (holder[0] != null) holder[0].dismiss();
+                setPendingFill(a.id, p.body);
+                openAccount(a.id);
+                tryFillPending();
+            });
+            row.addView(send);
+            LinearLayout.LayoutParams lp = Ui.matchWrap();
+            lp.bottomMargin = Ui.dp(this, 6);
+            row.setLayoutParams(lp);
+            col.addView(row);
+        }
+        MaterialButton broadcast = ghostButton("Broadcast ke beberapa akun");
+        broadcast.setOnClickListener(v -> {
+            if (holder[0] != null) holder[0].dismiss();
+            showBroadcastDialog(p.body);
+        });
+        col.addView(broadcast, Ui.matchWrap());
+        AlertDialog dlg = dialog("Kirim prompt ke akun")
+                .setView(dialogScroll(col))
+                .setNegativeButton("Batal", null)
+                .create();
+        holder[0] = dlg;
+        dlg.show();
     }
 
     private void usePrompt(Store.Prompt p) {
@@ -2166,8 +2498,12 @@ public class MainActivity extends AppCompatActivity {
         LinearLayout col = Ui.column(this);
         col.setPadding(Ui.dp(this, 20), Ui.dp(this, 8), Ui.dp(this, 20), 0);
         TextInputEditText title = input("Judul prompt", existing == null ? "" : existing.title, false);
-        TextInputEditText body = input("Isi prompt", existing == null ? "" : existing.body, true);
+        TextInputEditText category = input("Kategori, mis. Konten / Coding",
+                existing == null ? "Umum" : existing.category, false);
+        TextInputEditText body = input("Isi prompt, variabel pakai {nama}",
+                existing == null ? "" : existing.body, true);
         col.addView(title);
+        col.addView(category);
         col.addView(body);
         showValidatedDialog(validatedDialog(
                         existing == null ? "Tambah Prompt" : "Edit Prompt",
@@ -2189,15 +2525,77 @@ public class MainActivity extends AppCompatActivity {
                 p.id = UUID.randomUUID().toString();
                 p.title = t;
                 p.body = b;
+                String cat = category.getText().toString().trim();
+                p.category = cat.isEmpty() ? "Umum" : cat;
                 store.prompts.add(p);
             } else {
                 existing.title = t;
                 existing.body = b;
+                String cat = category.getText().toString().trim();
+                existing.category = cat.isEmpty() ? "Umum" : cat;
             }
             store.savePrompts();
             render();
             return true;
         });
+    }
+
+    // ---- Gerbang Pra-Kirim Fail-Closed (v4.3.0) ----
+    // Sebelum broadcast/diskusi/setujui-semua menyentuh akun,
+    // sinyal nyatanya diverifikasi. Gagal = dilewati + alasan
+    // dilaporkan, tidak pernah lanjut buta.
+
+    private boolean slotAvailableFor(String accountId) {
+        if (pool.containsKey(accountId)) return true;
+        if (!multiProfile) {
+            return accountId.equals(store.liveCookieOwnerId());
+        }
+        return SessionPoolPolicy.canAdmit(
+                new ArrayList<>(pool.keySet()),
+                protectedIdsForAdmission(), effectiveMaxWarm(),
+                accountId);
+    }
+
+    private PreSendGate.Result gatePre(PreSendGate.Action action,
+                                       Store.Account a) {
+        PreSendGate.Signals s = new PreSendGate.Signals();
+        s.accountExists = a != null;
+        if (a != null) {
+            s.needsLogin = "logged_out".equals(a.authState)
+                    || "needs_auth".equals(a.botState);
+            s.loginVerified = "authenticated".equals(a.authState)
+                    && !s.needsLogin;
+            s.guardSensitiveOn = a.guardSensitive;
+            s.slotAvailable = slotAvailableFor(a.id);
+            s.working = "working".equals(a.botState);
+            s.pendingApproval = pendingApprovalByAccount
+                    .getOrDefault(a.id, false);
+        }
+        return PreSendGate.evaluate(action, PreSendGate.Phase.PRE, s);
+    }
+
+    /** Saring target broadcast lewat gerbang; yang gagal
+     *  dilaporkan namanya + alasannya, tidak diam-diam hilang. */
+    private List<String> gateFilterBroadcast(List<String> ids) {
+        List<String> kept = new ArrayList<>();
+        List<String> skipped = new ArrayList<>();
+        for (String id : ids) {
+            Store.Account a = store.byId(id);
+            PreSendGate.Result r = gatePre(
+                    PreSendGate.Action.BROADCAST, a);
+            if (r.pass) {
+                kept.add(id);
+            } else {
+                skipped.add((a != null ? a.name : id)
+                        + " (" + r.reasonText() + ")");
+            }
+        }
+        if (!skipped.isEmpty()) {
+            toastLong("Gerbang pra-kirim melewati "
+                    + skipped.size() + " akun: "
+                    + String.join(", ", skipped));
+        }
+        return kept;
     }
 
     private void showBroadcastDialog(String prefill) {
@@ -2244,8 +2642,14 @@ public class MainActivity extends AppCompatActivity {
                 toast("Pilih minimal 1 akun");
                 return false;
             }
+            List<String> kept = gateFilterBroadcast(chosenIds);
+            if (kept.isEmpty()) {
+                toastLong("Broadcast batal: semua akun terpilih "
+                        + "gagal gerbang pra-kirim.");
+                return false;
+            }
             broadcastQueue.clear();
-            broadcastQueue.addAll(chosenIds);
+            broadcastQueue.addAll(kept);
             broadcastPrompt = text;
             broadcastIndex = 0;
             openBroadcastStep();
@@ -2265,10 +2669,28 @@ public class MainActivity extends AppCompatActivity {
             if (screen == Screen.BROWSER) render();
             return;
         }
-        String id = broadcastQueue.get(broadcastIndex);
-        setPendingFill(id, broadcastPrompt);
-        openAccount(id);
-        tryFillPending();
+        // Gerbang ulang per akun tepat sebelum dibuka: state bisa
+        // berubah sejak broadcast dimulai.
+        while (broadcastIndex < broadcastQueue.size()) {
+            String id = broadcastQueue.get(broadcastIndex);
+            Store.Account a = store.byId(id);
+            PreSendGate.Result r = gatePre(
+                    PreSendGate.Action.BROADCAST, a);
+            if (r.pass) {
+                setPendingFill(id, broadcastPrompt);
+                openAccount(id);
+                tryFillPending();
+                return;
+            }
+            toastLong("Gerbang pra-kirim melewati "
+                    + (a != null ? a.name : id) + ": "
+                    + r.reasonText());
+            broadcastIndex++;
+        }
+        broadcastQueue.clear();
+        broadcastIndex = -1;
+        toast("Broadcast selesai (sisa akun dilewati gerbang)");
+        if (screen == Screen.BROWSER) render();
     }
 
     // ------------------------------------------------------------------
@@ -2294,6 +2716,7 @@ public class MainActivity extends AppCompatActivity {
         }
         row.addView(texts, Ui.weight());
         SwitchMaterial sw = new SwitchMaterial(this);
+        sw.setId(View.generateViewId());
         sw.setChecked(checked);
         sw.setContentDescription(title);
         int[][] states = {{android.R.attr.state_checked}, {}};
@@ -2353,7 +2776,7 @@ public class MainActivity extends AppCompatActivity {
 
     private View renderSettings() {
         LinearLayout col = Ui.column(this);
-        col.addView(Ui.text(this, "Pengaturan", 24, pal.text, true));
+        col.addView(Ui.text(this, "Setelan", 24, pal.text, true));
 
         // --- Automation defaults (per-account settings live on each account) ---
         col.addView(sectionTitle("OTOMASI — DEFAULT AKUN BARU"));
@@ -2557,7 +2980,7 @@ public class MainActivity extends AppCompatActivity {
         // --- Appearance: 5 theme presets + wallpaper with transparency ---
         col.addView(sectionTitle("TEMA & WALLPAPER"));
         CardLayout lookCard = card();
-        TextView themeTitle = Ui.text(this, "Tema (5 pilihan)", 15, pal.text, false);
+        TextView themeTitle = Ui.text(this, "Tema (" + Ui.Palette.PRESET_NAMES.length + " pilihan)", 15, pal.text, false);
         lookCard.addView(themeTitle);
         LinearLayout swatches = Ui.row(this);
         swatches.setPadding(0, Ui.dp(this, 10), 0, Ui.dp(this, 4));
@@ -2587,10 +3010,16 @@ public class MainActivity extends AppCompatActivity {
             name.setPadding(0, Ui.dp(this, 4), 0, 0);
             item.addView(name);
             item.setOnClickListener(v -> { store.setThemePreset(preset); applyAppearance(); });
-            swatches.addView(item, new LinearLayout.LayoutParams(
-                    0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+            LinearLayout.LayoutParams ilp = new LinearLayout.LayoutParams(
+                    Ui.dp(this, 76), ViewGroup.LayoutParams.WRAP_CONTENT);
+            item.setLayoutParams(ilp);
+            swatches.addView(item);
         }
-        lookCard.addView(swatches);
+        android.widget.HorizontalScrollView swatchScroll =
+                new android.widget.HorizontalScrollView(this);
+        swatchScroll.setHorizontalScrollBarEnabled(false);
+        swatchScroll.addView(swatches);
+        lookCard.addView(swatchScroll);
 
         LinearLayout wallpaperBtns = Ui.row(this);
         wallpaperBtns.setPadding(0, Ui.dp(this, 8), 0, 0);
@@ -2641,6 +3070,10 @@ public class MainActivity extends AppCompatActivity {
         lookCard.addView(switchRow("Blur wallpaper",
                 "Melembutkan gambar latar supaya teks tetap terbaca (Android 12+).",
                 store.wallpaperBlur(), v -> { store.setWallpaperBlur(v); applyAppearance(); }));
+        lookCard.addView(switchRow("Kurangi animasi",
+                "Mematikan blur wallpaper real-time agar HP entry-level ringan.",
+                store.reduceAnimations(),
+                v -> { store.setReduceAnimations(v); applyAppearance(); }));
         col.addView(lookCard);
 
         // --- Floating session ---
@@ -2793,7 +3226,7 @@ public class MainActivity extends AppCompatActivity {
 
         LinearLayout updateRow = Ui.row(this);
         updateRow.setPadding(0, Ui.dp(this, 14), 0, 0);
-        updateRow.addView(Ui.text(this, "Versi terpasang: 4.2.1", 14, pal.text, false),
+        updateRow.addView(Ui.text(this, "Versi terpasang: " + AppVersion.NAME, 14, pal.text, false),
                 Ui.weight());
         MaterialButton updateBtn = ghostButton("Cek update");
         updateBtn.setOnClickListener(v -> checkForUpdate());
@@ -2912,7 +3345,7 @@ public class MainActivity extends AppCompatActivity {
         col.addView(backupCard);
 
         TextView about = Ui.text(this,
-                "My Muses v4.2.1 \u00b7 "
+                "My Muses v" + AppVersion.NAME + " \u00b7 "
                         + (multiProfile ? "isolasi MULTI_PROFILE aktif"
                                         : "mode kompatibilitas cookie terenkripsi")
                         + "\nApp ini membuka muse.ai di WebView per akun; "
@@ -3049,8 +3482,25 @@ public class MainActivity extends AppCompatActivity {
         return sch + "://" + h + ":" + port;
     }
 
+    private String proxyRuleFor(Store.Account a) {
+        String rule = a != null
+                ? proxyRule(a.proxyEnabled, a.proxyScheme, a.proxyHost,
+                        a.proxyPort)
+                : "";
+        if (rule.isEmpty()) {
+            rule = proxyRule(store.globalProxyEnabled(),
+                    store.globalProxyScheme(), store.globalProxyHost(),
+                    store.globalProxyPort());
+        }
+        return rule;
+    }
+
     private void applyProxyForAccount(Store.Account a) {
-        applyProxyForAccount(a, false);
+        applyProxyForAccount(a, false, null);
+    }
+
+    private void applyProxyForAccount(Store.Account a, boolean force) {
+        applyProxyForAccount(a, force, null);
     }
 
     /** appliedProxy is set only in the success callback (H7): a
@@ -3059,16 +3509,27 @@ public class MainActivity extends AppCompatActivity {
      *  never whatever tab happens to be active later, and never a
      *  tab that is currently working. One shared executor keeps
      *  applies ordered. */
-    private void applyProxyForAccount(Store.Account a, boolean force) {
-        String rule = a != null
-                ? proxyRule(a.proxyEnabled, a.proxyScheme, a.proxyHost, a.proxyPort)
-                : "";
-        if (rule.isEmpty()) {
-            rule = proxyRule(store.globalProxyEnabled(), store.globalProxyScheme(),
-                    store.globalProxyHost(), store.globalProxyPort());
+    private void applyProxyForAccount(Store.Account a, boolean force,
+                                      Runnable afterApplied) {
+        applyProxyForAccount(a, force, afterApplied, null);
+    }
+
+    private void applyProxyForAccount(Store.Account a, boolean force,
+                                      Runnable afterApplied,
+                                      Runnable onFailed) {
+        String rule = proxyRuleFor(a);
+        if (!force && rule.equals(appliedProxy)
+                && pendingProxyRule == null) {
+            if (afterApplied != null) afterApplied.run();
+            return;
         }
-        if (!force && rule.equals(appliedProxy)) return;
-        if (!force && rule.equals(pendingProxyRule)) return;
+        if (afterApplied != null || onFailed != null) {
+            pendingProxyCallbacks.add(
+                    new ProxyCallback(rule, afterApplied, onFailed));
+        }
+        if (!force && rule.equals(pendingProxyRule)) {
+            return;
+        }
         final String targetRule = rule;
         final String targetAccountId = a != null ? a.id : activeAccountId;
         final int seq = ++proxyRequestSeq;
@@ -3077,7 +3538,15 @@ public class MainActivity extends AppCompatActivity {
             if (!WebViewFeature.isFeatureSupported(WebViewFeature.PROXY_OVERRIDE)) {
                 pendingProxyRule = null;
                 if (!targetRule.isEmpty()) {
-                    toastLong("WebView HP ini tidak mendukung proxy override");
+                    // Fail-closed: proxy diminta tapi tidak bisa
+                    // diterapkan -> halaman tidak dimuat langsung,
+                    // pemanggil latar diberi outcome gagal jujur.
+                    failPendingProxyCallbacks(targetRule);
+                    toastLong("WebView HP ini tidak mendukung proxy "
+                            + "override; akun tidak dimuat agar trafik "
+                            + "tidak lolos langsung.");
+                } else {
+                    runPendingProxyCallbacks("");
                 }
                 return;
             }
@@ -3094,23 +3563,102 @@ public class MainActivity extends AppCompatActivity {
                         && "working".equals(target.botState)) {
                     toastLong("Proxy diterapkan, tab " + target.name
                             + " tidak dimuat ulang karena sedang bekerja");
-                } else if (wv != null) {
+                } else if (wv != null
+                        && !pendingProxyLoadIds.contains(targetAccountId)) {
                     wv.reload();
                 }
                 if (!targetRule.isEmpty()) toast("Proxy aktif: " + targetRule);
+                // Load pertama yang ditunda kini boleh jalan, hanya
+                // untuk akun yang rule-nya cocok dengan yang terpasang.
+                for (String pid : new ArrayList<>(pendingProxyLoadIds)) {
+                    Store.Account pa = store.byId(pid);
+                    if (pa != null && proxyRuleFor(pa).equals(appliedProxy)) {
+                        pendingProxyLoadIds.remove(pid);
+                        WebView pwv = pool.get(pid);
+                        if (pwv != null && pwv.getUrl() == null) {
+                            pwv.loadUrl(LinkPolicy.startUrl(
+                                    pa.lastUrl, HOME_URL));
+                        }
+                    }
+                }
+                runPendingProxyCallbacks(appliedProxy);
             });
             if (targetRule.isEmpty()) {
                 controller.clearProxyOverride(proxyExecutor, onApplied);
             } else {
+                // Fail-closed (audit MEDIUM): tanpa addDirect,
+                // proxy gagal = trafik gagal, bukan lolos langsung.
                 ProxyConfig config = new ProxyConfig.Builder()
                         .addProxyRule(targetRule)
-                        .addDirect()
                         .build();
                 controller.setProxyOverride(config, proxyExecutor, onApplied);
             }
         } catch (Throwable t) {
-            if (seq == proxyRequestSeq) pendingProxyRule = null;
+            if (seq == proxyRequestSeq) {
+                pendingProxyRule = null;
+                failPendingProxyCallbacks(targetRule);
+            }
             toastLong("Proxy gagal diterapkan: " + t.getMessage());
+        }
+    }
+
+    /** Jalankan callback yang rule-nya cocok dengan yang
+     *  terpasang; sisanya fail (superseded jalur lain). */
+    private void runPendingProxyCallbacks(String installedRule) {
+        List<ProxyCallback> cbs =
+                new ArrayList<>(pendingProxyCallbacks);
+        pendingProxyCallbacks.clear();
+        for (ProxyCallback cb : cbs) {
+            if (cb.rule.equals(installedRule)) {
+                if (cb.ok != null) cb.ok.run();
+            } else if (cb.fail != null) {
+                cb.fail.run();
+            }
+        }
+    }
+
+    private void failPendingProxyCallbacks(String failedRule) {
+        List<ProxyCallback> cbs =
+                new ArrayList<>(pendingProxyCallbacks);
+        pendingProxyCallbacks.clear();
+        for (ProxyCallback cb : cbs) {
+            if (cb.rule.equals(failedRule) && cb.fail != null) {
+                cb.fail.run();
+            } else if (!cb.rule.equals(failedRule)) {
+                // Permintaan rule lain masih menunggu gilirannya;
+                // jangan dibunuh oleh kegagalan rule ini.
+                pendingProxyCallbacks.add(cb);
+            }
+        }
+    }
+
+    /**
+     * Gerbang proxy proses latar (v4.3.1): warm-up dan
+     * approve-all wajib memasang proxy akun yang diproses
+     * SEBELUM tabnya dibuat/dipoll, atau berhenti dengan
+     * outcome jujur. Tanpa ini tab latar termuat tertunda
+     * selamanya (pendingProxyLoadIds) atau terpoll lewat
+     * proxy akun lain.
+     */
+    private void ensureProxyForBackground(Store.Account a,
+                                          Runnable ok,
+                                          Runnable fail) {
+        if (proxyRuleFor(a).equals(appliedProxy)
+                && pendingProxyRule == null) {
+            ok.run();
+            return;
+        }
+        applyProxyForAccount(a, false, ok, fail);
+    }
+
+    /** Setelah proses latar selesai, kembalikan proxy akun
+     *  aktif yang sedang dilihat Aja (proxy WebView memang
+     *  process-wide; tab bekerja tidak dimuat ulang). */
+    private void restoreActiveProxy() {
+        Store.Account active = store.byId(activeAccountId);
+        if (active != null
+                && !proxyRuleFor(active).equals(appliedProxy)) {
+            applyProxyForAccount(active, false);
         }
     }
 
@@ -3278,7 +3826,7 @@ public class MainActivity extends AppCompatActivity {
         }).start();
     }
 
-    private static final String CURRENT_VERSION = "4.2.1";
+    private static final String CURRENT_VERSION = AppVersion.NAME;
 
     private void checkForUpdate() {
         if (updateCheckInFlight) {
@@ -3569,7 +4117,273 @@ public class MainActivity extends AppCompatActivity {
         return out;
     }
 
+    private View hubSegmented() {
+        LinearLayout row = Ui.row(this);
+        row.setBackground(Ui.rounded(pal.surfaceAlt, pal.border, 14, this));
+        row.setPadding(Ui.dp(this, 4), Ui.dp(this, 4),
+                Ui.dp(this, 4), Ui.dp(this, 4));
+        MaterialButton hub = teamHubMode
+                ? primaryButton("HUB") : ghostButton("HUB");
+        hub.setOnClickListener(v -> { teamHubMode = true; render(); });
+        row.addView(hub, Ui.weight());
+        MaterialButton room = !teamHubMode
+                ? primaryButton("Ruang Tim") : ghostButton("Ruang Tim");
+        room.setOnClickListener(v -> { teamHubMode = false; render(); });
+        LinearLayout.LayoutParams lp = Ui.weight();
+        lp.leftMargin = Ui.dp(this, 6);
+        room.setLayoutParams(lp);
+        row.addView(room);
+        LinearLayout.LayoutParams rlp = Ui.matchWrap();
+        rlp.bottomMargin = Ui.dp(this, 10);
+        row.setLayoutParams(rlp);
+        return row;
+    }
+
+    private String hubStripText(List<HubPolicy.Panel> panels) {
+        HubPolicy.Counts c = HubPolicy.counts(panels);
+        return "Akun " + HubPolicy.capacityLabel(c.total)
+                + "  ·  Online " + c.online + "/" + c.total
+                + "  ·  Bekerja " + c.working
+                + "  ·  Izin menunggu " + c.pending
+                + "\nAntrean " + hubQueueCount()
+                + "  ·  Sesi aktif " + pool.size() + "/"
+                + effectiveMaxWarm() + " ("
+                + SessionPoolPolicy.presetLabel(store.maxWarmTabs()) + ")"
+                + (multiProfile ? "" : "  ·  mode kompatibilitas: 1 sesi");
+    }
+
+    private View renderHub() {
+        LinearLayout col = Ui.column(this);
+        col.setPadding(Ui.dp(this, 16), Ui.dp(this, 16),
+                Ui.dp(this, 16), Ui.dp(this, 12));
+        List<HubPolicy.Panel> panels = hubPanels();
+        HubPolicy.Counts counts = HubPolicy.counts(panels);
+        int attention = counts.pending + counts.needsLogin;
+
+        LinearLayout titleRow = Ui.row(this);
+        LinearLayout titles = Ui.column(this);
+        titles.addView(Ui.text(this, "HUB — Menara Tim",
+                22, pal.text, true));
+        titles.addView(Ui.text(this,
+                "Panel semua akun, sesi dibatasi preset",
+                12, pal.muted, false));
+        titleRow.addView(titles, Ui.weight());
+        titleRow.addView(Ui.text(this,
+                HubPolicy.capacityLabel(counts.total),
+                16, pal.accent, true));
+        col.addView(titleRow);
+        col.addView(Ui.spacer(this, 10));
+        col.addView(identityBar());
+        col.addView(hubSegmented());
+
+        // Strip status padat + perlu perhatian (ketuk = saring).
+        LinearLayout strip = Ui.column(this);
+        strip.setBackground(Ui.rounded(pal.surface, pal.border, 16, this));
+        strip.setPadding(Ui.dp(this, 12), Ui.dp(this, 10),
+                Ui.dp(this, 12), Ui.dp(this, 10));
+        TextView stats = Ui.text(this, hubStripText(panels),
+                13, pal.text, false);
+        stats.setTag("hubStats");
+        strip.addView(stats);
+        LinearLayout attRow = Ui.row(this);
+        attRow.setPadding(0, Ui.dp(this, 8), 0, 0);
+        TextView att = Ui.text(this, attention == 0
+                        ? "✓ Tidak ada yang perlu perhatian"
+                        : "⚠ " + attention + " perlu perhatian ("
+                                + counts.pending + " izin menunggu, "
+                                + counts.needsLogin + " perlu login)"
+                                + (hubAttentionOnly
+                                        ? " — ketuk untuk tampilkan semua"
+                                        : " — ketuk untuk saring"),
+                12, attention == 0 ? pal.ok : pal.warn, true);
+        attRow.addView(att, Ui.weight());
+        strip.addView(attRow);
+        strip.setOnClickListener(v -> {
+            hubAttentionOnly = !hubAttentionOnly;
+            render();
+        });
+        LinearLayout.LayoutParams slp = Ui.matchWrap();
+        slp.bottomMargin = Ui.dp(this, 10);
+        strip.setLayoutParams(slp);
+        col.addView(strip);
+
+        // Aksi utama tetap mudah dijangkau di atas daftar.
+        LinearLayout actions = Ui.row(this);
+        MaterialButton warmBtn = primaryButton(warmUpRunning
+                ? "■ Batalkan warming" : "🔥 Panaskan");
+        warmBtn.setOnClickListener(v -> {
+            if (warmUpRunning) { stopWarmUp(true); render(); }
+            else startWarmUp();
+        });
+        actions.addView(warmBtn, Ui.weight());
+        boolean approveRunning = approveAllSweep != null
+                && approveAllSweep.isRunning();
+        MaterialButton approveBtn = primaryButton(approveRunning
+                ? "■ Stop izin" : "✓ Semua izin");
+        approveBtn.setOnClickListener(v -> {
+            if (approveAllSweep != null && approveAllSweep.isRunning()) {
+                stopApproveAll(true);
+                render();
+            } else {
+                confirmApproveAll();
+            }
+        });
+        LinearLayout.LayoutParams alp = Ui.weight();
+        alp.leftMargin = Ui.dp(this, 8);
+        approveBtn.setLayoutParams(alp);
+        actions.addView(approveBtn);
+        MaterialButton broadcastBtn = ghostButton("📣 Broadcast");
+        broadcastBtn.setOnClickListener(v -> showBroadcastDialog(""));
+        LinearLayout.LayoutParams blp = Ui.weight();
+        blp.leftMargin = Ui.dp(this, 8);
+        broadcastBtn.setLayoutParams(blp);
+        actions.addView(broadcastBtn);
+        col.addView(actions);
+        if (!pendingOpenQueue.isEmpty()) {
+            MaterialButton cancelQueue = ghostButton(
+                    "Batalkan antrean buka akun ("
+                            + pendingOpenQueue.size() + ")");
+            cancelQueue.setOnClickListener(v -> {
+                pendingOpenQueue.clear();
+                toast("Antrean buka akun dibatalkan");
+                render();
+            });
+            LinearLayout.LayoutParams clp = Ui.matchWrap();
+            clp.topMargin = Ui.dp(this, 8);
+            cancelQueue.setLayoutParams(clp);
+            col.addView(cancelQueue);
+        }
+        TextView warmStatus = Ui.text(this,
+                warmUpStatus.isEmpty()
+                        ? "Panaskan sesi membuka akun terakhir aktif "
+                                + "bergiliran di latar sampai batas preset."
+                        : warmUpStatus,
+                12, pal.muted, false);
+        warmStatus.setTag("warmUpStatus");
+        warmStatus.setPadding(0, Ui.dp(this, 8), 0, 0);
+        col.addView(warmStatus);
+        TextView approveStatus = Ui.text(this,
+                approveAllStatus.isEmpty()
+                        ? "Satu ketuk memeriksa semua akun di latar; "
+                                + "kartu sensitif dilewati gerbang pra-kirim."
+                        : approveAllStatus,
+                12, pal.muted, false);
+        approveStatus.setTag("approveAllStatus");
+        approveStatus.setPadding(0, Ui.dp(this, 4), 0, Ui.dp(this, 8));
+        col.addView(approveStatus);
+
+        // Filter chip + pencarian nama.
+        String[] filterLabels = {"Semua", "Online", "Bekerja", "Tidur",
+                "Izin menunggu"};
+        HubPolicy.Filter[] filterValues = {HubPolicy.Filter.ALL,
+                HubPolicy.Filter.ONLINE, HubPolicy.Filter.WORKING,
+                HubPolicy.Filter.SLEEPING, HubPolicy.Filter.PENDING};
+        LinearLayout chipRow = Ui.row(this);
+        for (int i = 0; i < filterLabels.length; i++) {
+            final HubPolicy.Filter f = filterValues[i];
+            boolean selected = hubFilter == f && !hubAttentionOnly;
+            TextView chip = Ui.text(this, filterLabels[i], 13,
+                    selected ? pal.onAccent : pal.text, selected);
+            chip.setBackground(Ui.rounded(
+                    selected ? pal.accent : pal.surfaceAlt,
+                    pal.border, 20, this));
+            chip.setPadding(Ui.dp(this, 14), Ui.dp(this, 8),
+                    Ui.dp(this, 14), Ui.dp(this, 8));
+            LinearLayout.LayoutParams lp = Ui.wrapWrap();
+            lp.rightMargin = Ui.dp(this, 8);
+            chip.setLayoutParams(lp);
+            chip.setOnClickListener(v -> {
+                hubFilter = f;
+                hubAttentionOnly = false;
+                render();
+            });
+            chipRow.addView(chip);
+        }
+        android.widget.HorizontalScrollView chipScroll =
+                new android.widget.HorizontalScrollView(this);
+        chipScroll.setHorizontalScrollBarEnabled(false);
+        chipScroll.addView(chipRow);
+        col.addView(chipScroll);
+        TextInputEditText search = input("Cari nama akun…",
+                hubSearch, false);
+        search.setSingleLine(true);
+        search.setBackground(Ui.rounded(pal.surfaceAlt, pal.border,
+                24, this));
+        LinearLayout.LayoutParams searchLp = Ui.matchWrap();
+        searchLp.topMargin = Ui.dp(this, 8);
+        searchLp.bottomMargin = Ui.dp(this, 8);
+        search.setLayoutParams(searchLp);
+        search.addTextChangedListener(new android.text.TextWatcher() {
+            public void beforeTextChanged(CharSequence s, int a,
+                                          int b, int c) { }
+            public void onTextChanged(CharSequence s, int a,
+                                      int b, int c) { }
+            public void afterTextChanged(android.text.Editable s) {
+                hubSearch = s.toString();
+                if (hubAdapter != null) {
+                    hubAdapter.submit(hubVisiblePanels());
+                }
+            }
+        });
+        col.addView(search);
+
+        if (store.accounts.isEmpty()) {
+            col.addView(Ui.text(this,
+                    "Belum ada akun. Tambah akun dulu di tab Akun.",
+                    13, pal.muted, false));
+        }
+        RecyclerView list = new RecyclerView(this);
+        list.setLayoutManager(new LinearLayoutManager(this));
+        hubAdapter = new HubPanelAdapter(HubPanelAdapter.MODE_HUB);
+        list.setAdapter(hubAdapter);
+        hubAdapter.submit(hubVisiblePanels());
+        col.addView(list, new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f));
+
+        // Diskusi 2 akun: berhenti selalu terlihat saat berjalan.
+        if (discussionRunning) {
+            TextView st = Ui.text(this, discStatus, 13, pal.text, false);
+            st.setTag("discStatus");
+            st.setPadding(0, Ui.dp(this, 8), 0, Ui.dp(this, 6));
+            col.addView(st);
+            MaterialButton stop = ghostButton("■ Berhenti diskusi");
+            stop.setTextColor(pal.danger);
+            stop.setOnClickListener(v -> stopDiscussionByUser());
+            col.addView(stop, Ui.matchWrap());
+        } else {
+            LinearLayout footer = Ui.row(this);
+            MaterialButton start = ghostButton("Diskusi 2 akun");
+            start.setOnClickListener(v -> {
+                TeamData.Room room = team.roomById(selectedRoomId);
+                if (room != null) showDiscussionDialog(room);
+            });
+            footer.addView(start, Ui.weight());
+            MaterialButton autoQuick = ghostButton("⚡ Otomasi ringkas");
+            autoQuick.setOnClickListener(v -> {
+                LinearLayout acol = Ui.column(this);
+                acol.setPadding(Ui.dp(this, 16), Ui.dp(this, 4),
+                        Ui.dp(this, 16), Ui.dp(this, 8));
+                acol.addView(automationQuickSection());
+                dialog("Otomasi ringkas — semua akun")
+                        .setView(dialogScroll(acol))
+                        .setPositiveButton("Selesai", null)
+                        .show();
+            });
+            LinearLayout.LayoutParams alp2 = Ui.weight();
+            alp2.leftMargin = Ui.dp(this, 8);
+            autoQuick.setLayoutParams(alp2);
+            footer.addView(autoQuick);
+            LinearLayout.LayoutParams lp = Ui.matchWrap();
+            lp.topMargin = Ui.dp(this, 8);
+            footer.setLayoutParams(lp);
+            col.addView(footer);
+        }
+        return col;
+    }
+
+
     private View renderTeam() {
+        if (teamHubMode) return renderHub();
         LinearLayout col = Ui.column(this);
         col.addView(Ui.text(this, "Ruang Tim", 24, pal.text, true));
         TextView sub = Ui.text(this,
@@ -3580,7 +4394,11 @@ public class MainActivity extends AppCompatActivity {
                 13, pal.muted, false);
         sub.setPadding(0, Ui.dp(this, 4), 0, Ui.dp(this, 12));
         col.addView(sub);
-        col.addView(towerCard());
+        col.addView(identityBar());
+        col.addView(hubSegmented());
+        CardLayout autoCard = card();
+        autoCard.addView(automationQuickSection());
+        col.addView(autoCard);
 
         // Room chips
         LinearLayout chips = Ui.row(this);
@@ -3626,6 +4444,533 @@ public class MainActivity extends AppCompatActivity {
     // ------------------------------------------------------------------
     // Menara Tim + diskusi 2 akun (komunikasi nyata dua arah)
     // ------------------------------------------------------------------
+
+    /** Data panel HUB satu sumber (v4.3.0): HUB, rel perpindahan,
+     *  dan gelembung akun membaca status yang sama dari sini /
+     *  runtime Store. Cuplikan terakhir dihitung sekali. */
+    private List<HubPolicy.Panel> hubPanels() {
+        java.util.Map<String, String> snippets = new java.util.HashMap<>();
+        for (int i = team.messages.size() - 1; i >= 0; i--) {
+            TeamData.Message m = team.messages.get(i);
+            if (!snippets.containsKey(m.author)) {
+                String s = m.text.replaceAll("\\s+", " ").trim();
+                snippets.put(m.author,
+                        s.length() > 90 ? s.substring(0, 90) + "…" : s);
+            }
+        }
+        java.util.Map<String, Integer> queuePos =
+                HubPolicy.queuePositions(new ArrayList<>(pendingOpenQueue));
+        List<HubPolicy.Panel> out = new ArrayList<>();
+        for (Store.Account a : store.accounts) {
+            boolean needs = "logged_out".equals(a.authState)
+                    || "needs_auth".equals(a.botState);
+            out.add(new HubPolicy.Panel(
+                    a.id, a.name, a.note, a.color, a.lastActiveAt,
+                    pool.containsKey(a.id),
+                    "authenticated".equals(a.authState) && !needs,
+                    needs,
+                    "working".equals(a.botState),
+                    pendingApprovalByAccount.getOrDefault(a.id, false),
+                    queuePos.getOrDefault(a.id, 0),
+                    warmUpRunning && a.id.equals(warmUpCurrentId),
+                    anyAutomation(a),
+                    snippets.getOrDefault(a.name, "")));
+        }
+        return out;
+    }
+
+    /** Perlu perhatian: izin menunggu + perlu login (sinyal nyata). */
+    private int hubAttentionCount(List<HubPolicy.Panel> panels) {
+        HubPolicy.Counts c = HubPolicy.counts(panels);
+        return c.pending + c.needsLogin;
+    }
+
+    private List<HubPolicy.Panel> hubVisiblePanels() {
+        List<HubPolicy.Panel> all = hubPanels();
+        if (hubAttentionOnly) {
+            List<HubPolicy.Panel> att = new ArrayList<>();
+            for (HubPolicy.Panel p : all) {
+                if (p.status() == HubPolicy.Status.PENDING
+                        || p.status() == HubPolicy.Status.NEEDS_LOGIN) {
+                    att.add(p);
+                }
+            }
+            return HubPolicy.visible(att, HubPolicy.Filter.ALL, hubSearch);
+        }
+        return HubPolicy.visible(all, hubFilter, hubSearch);
+    }
+
+
+    // ---- Komponen Interface My Muses (v4.3.0) ----
+
+    private Store.Account identityAccount() {
+        Store.Account a = store.byId(activeAccountId);
+        if (a == null) a = store.byId(store.lastAccountId());
+        return a;
+    }
+
+    private int panelStatusColor(HubPolicy.Panel p) {
+        switch (p.status()) {
+            case PENDING: return pal.warn;
+            case WORKING: return pal.warn;
+            case NEEDS_LOGIN: return pal.danger;
+            case ONLINE: return pal.ok;
+            case QUEUED: case WARMING: return pal.accent2;
+            default: return pal.muted;
+        }
+    }
+
+    private TextView smallChip(String text, int fg, int bg) {
+        TextView c = Ui.text(this, text, 10, fg, true);
+        c.setBackground(Ui.rounded(bg, pal.border, 20, this));
+        c.setPadding(Ui.dp(this, 7), Ui.dp(this, 2),
+                Ui.dp(this, 7), Ui.dp(this, 2));
+        LinearLayout.LayoutParams lp = Ui.wrapWrap();
+        lp.leftMargin = Ui.dp(this, 6);
+        c.setLayoutParams(lp);
+        return c;
+    }
+
+    /** Avatar inisial cincin warna identitas, nol bitmap. */
+    private View ringAvatar(Store.Account a, int sizeDp) {
+        FrameLayout wrap = new FrameLayout(this);
+        int outer = Ui.dp(this, sizeDp + 6);
+        wrap.setLayoutParams(new LinearLayout.LayoutParams(outer, outer));
+        android.graphics.drawable.GradientDrawable ring =
+                new android.graphics.drawable.GradientDrawable();
+        ring.setShape(android.graphics.drawable.GradientDrawable.OVAL);
+        ring.setColor(0x00000000);
+        ring.setStroke(Math.max(2, Ui.dp(this, 2)), a.color);
+        wrap.setBackground(ring);
+        TextView av = Ui.avatar(this, a.name, a.color, sizeDp);
+        FrameLayout.LayoutParams lp = new FrameLayout.LayoutParams(
+                Ui.dp(this, sizeDp), Ui.dp(this, sizeDp));
+        lp.gravity = Gravity.CENTER;
+        av.setLayoutParams(lp);
+        attach(wrap, av);
+        return wrap;
+    }
+
+    /** Bilah identitas persisten Tim/Prompt/Web: akun aktif selalu
+     *  terlihat, ganti 1-2 ketuk dari mana saja. */
+    private View identityBar() {
+        Store.Account a = identityAccount();
+        LinearLayout bar = Ui.row(this);
+        bar.setBackground(Ui.rounded(pal.surfaceAlt, pal.border, 16, this));
+        bar.setPadding(Ui.dp(this, 10), Ui.dp(this, 7),
+                Ui.dp(this, 10), Ui.dp(this, 7));
+        LinearLayout.LayoutParams blp = Ui.matchWrap();
+        blp.bottomMargin = Ui.dp(this, 10);
+        bar.setLayoutParams(blp);
+        if (a == null) {
+            bar.addView(Ui.text(this, "Belum ada akun aktif", 13,
+                    pal.muted, false), Ui.weight());
+            MaterialButton add = ghostButton("+ Akun");
+            add.setOnClickListener(v -> showAccountDialog(null));
+            bar.addView(add);
+            return bar;
+        }
+        bar.addView(ringAvatar(a, 30));
+        LinearLayout texts = Ui.column(this);
+        texts.setPadding(Ui.dp(this, 10), 0, Ui.dp(this, 6), 0);
+        texts.addView(Ui.text(this, a.name, 14, pal.text, true));
+        texts.addView(Ui.text(this, statusText(a)
+                + (pool.containsKey(a.id) ? " · sesi termuat" : " · tidur"),
+                11, statusColor(a), false));
+        bar.addView(texts, Ui.weight());
+        MaterialButton ganti = ghostButton("Ganti");
+        ganti.setOnClickListener(v -> showAccountPicker());
+        bar.addView(ganti);
+        bar.setOnClickListener(v -> showAccountPicker());
+        return bar;
+    }
+
+    /** Sheet pemilih akun / switcher cepat: ketuk langsung pindah. */
+    private void showAccountPicker() {
+        if (store.accounts.isEmpty()) {
+            toast("Belum ada akun — tambah dulu di tab Akun");
+            return;
+        }
+        LinearLayout col = Ui.column(this);
+        col.setPadding(Ui.dp(this, 16), Ui.dp(this, 8),
+                Ui.dp(this, 16), Ui.dp(this, 8));
+        final AlertDialog[] holder = new AlertDialog[1];
+        for (HubPolicy.Panel p : HubPolicy.visible(
+                hubPanels(), HubPolicy.Filter.ALL, "")) {
+            Store.Account a = store.byId(p.id);
+            if (a == null) continue;
+            LinearLayout row = Ui.row(this);
+            row.setBackground(Ui.rounded(pal.surface,
+                    p.id.equals(activeAccountId)
+                            ? pal.accent : pal.border, 14, this));
+            row.setPadding(Ui.dp(this, 10), Ui.dp(this, 8),
+                    Ui.dp(this, 10), Ui.dp(this, 8));
+            row.addView(ringAvatar(a, 32));
+            LinearLayout texts = Ui.column(this);
+            texts.setPadding(Ui.dp(this, 10), 0, Ui.dp(this, 6), 0);
+            LinearLayout nameRow = Ui.row(this);
+            nameRow.addView(Ui.text(this, a.name, 14, pal.text, true));
+            if (p.id.equals(activeAccountId)) {
+                nameRow.addView(smallChip("AKTIF", pal.onAccent, pal.accent));
+            }
+            texts.addView(nameRow);
+            texts.addView(Ui.text(this, p.statusLabel(), 12,
+                    panelStatusColor(p), false));
+            row.addView(texts, Ui.weight());
+            row.addView(Ui.text(this, "›", 18, pal.muted, true));
+            LinearLayout.LayoutParams lp = Ui.matchWrap();
+            lp.bottomMargin = Ui.dp(this, 6);
+            lp.topMargin = Ui.dp(this, 2);
+            row.setLayoutParams(lp);
+            row.setOnClickListener(v -> {
+                if (holder[0] != null) holder[0].dismiss();
+                openAccount(a.id);
+            });
+            row.setOnLongClickListener(v -> {
+                if (holder[0] != null) holder[0].dismiss();
+                showAccountDetail(a);
+                return true;
+            });
+            col.addView(row);
+        }
+        AlertDialog dlg = dialog("Pindah akun")
+                .setView(dialogScroll(col))
+                .setNegativeButton("Batal", null)
+                .create();
+        holder[0] = dlg;
+        dlg.show();
+    }
+
+    /** Sheet detail akun: status, otomasi, proxy, sesi, aksi. */
+    private void showAccountDetail(Store.Account a) {
+        if (a == null) return;
+        HubPolicy.Panel panel = null;
+        for (HubPolicy.Panel p : hubPanels()) {
+            if (p.id.equals(a.id)) { panel = p; break; }
+        }
+        LinearLayout col = Ui.column(this);
+        col.setPadding(Ui.dp(this, 18), Ui.dp(this, 8),
+                Ui.dp(this, 18), Ui.dp(this, 8));
+        LinearLayout head = Ui.row(this);
+        head.addView(ringAvatar(a, 40));
+        LinearLayout texts = Ui.column(this);
+        texts.setPadding(Ui.dp(this, 12), 0, 0, 0);
+        LinearLayout nameRow = Ui.row(this);
+        nameRow.addView(Ui.text(this, a.name, 17, pal.text, true));
+        if (a.id.equals(activeAccountId)) {
+            nameRow.addView(smallChip("AKTIF", pal.onAccent, pal.accent));
+        }
+        if (a.pinned) {
+            nameRow.addView(smallChip("PIN", pal.text, pal.surfaceAlt));
+        }
+        texts.addView(nameRow);
+        texts.addView(Ui.text(this,
+                panel != null ? panel.statusLabel() : statusText(a),
+                12, panel != null ? panelStatusColor(panel)
+                        : statusColor(a), false));
+        head.addView(texts, Ui.weight());
+        col.addView(head);
+        String proxy = a.proxyEnabled
+                ? a.proxyScheme + " " + a.proxyHost + ":" + a.proxyPort
+                : store.globalProxyEnabled()
+                        ? "global " + store.globalProxyScheme() + " "
+                                + store.globalProxyHost() + ":"
+                                + store.globalProxyPort()
+                        : "tidak ada";
+        String[][] rows = {
+                {"Status sesi", pool.containsKey(a.id)
+                        ? "termuat (hangat)" : "tidur (belum termuat)"},
+                {"Login", statusText(a)},
+                {"Otomasi", anyAutomation(a)
+                        ? automationSummary(a) : "semua mati"},
+                {"Guard sensitif", a.guardSensitive ? "menyala" : "mati"},
+                {"Proxy", proxy},
+                {"Terakhir aktif", Ui.relativeTime(a.lastActiveAt)},
+                {"Catatan", a.note.isEmpty() ? "—" : a.note},
+        };
+        for (String[] r : rows) {
+            LinearLayout row = Ui.row(this);
+            row.setPadding(0, Ui.dp(this, 7), 0, Ui.dp(this, 7));
+            row.addView(Ui.text(this, r[0], 12, pal.muted, true),
+                    new LinearLayout.LayoutParams(
+                            Ui.dp(this, 110),
+                            ViewGroup.LayoutParams.WRAP_CONTENT));
+            row.addView(Ui.text(this, r[1], 13, pal.text, false),
+                    Ui.weight());
+            col.addView(row);
+        }
+        final AlertDialog[] holder = new AlertDialog[1];
+        String[][] actions = {
+                {"Buka akun", "open"}, {"Otomasi", "auto"},
+                {"Proxy", "proxy"}, {"Edit", "edit"},
+                {a.pinned ? "Lepas pin" : "Pin di atas", "pin"},
+                {a.desktopUa ? "Mode mobile" : "Mode desktop", "ua"},
+                {"Logout", "logout"}, {"Hapus akun", "delete"},
+        };
+        for (int i = 0; i < actions.length; i += 2) {
+            LinearLayout row = Ui.row(this);
+            row.setPadding(0, Ui.dp(this, 6), 0, 0);
+            for (int j = i; j < Math.min(i + 2, actions.length); j++) {
+                final String key = actions[j][1];
+                MaterialButton b = ghostButton(actions[j][0]);
+                if ("delete".equals(key) || "logout".equals(key)) {
+                    b.setTextColor(pal.danger);
+                }
+                b.setOnClickListener(v -> {
+                    if (holder[0] != null) holder[0].dismiss();
+                    switch (key) {
+                        case "open": openAccount(a.id); break;
+                        case "auto": showAutomationDialog(a); break;
+                        case "proxy": showProxyDialog(a); break;
+                        case "edit": showAccountDialog(a); break;
+                        case "pin":
+                            a.pinned = !a.pinned;
+                            store.saveAccounts();
+                            render();
+                            break;
+                        case "ua":
+                            a.desktopUa = !a.desktopUa;
+                            store.saveAccounts();
+                            applyUserAgent(a);
+                            toast(a.desktopUa ? "Mode desktop aktif"
+                                    : "Mode mobile aktif");
+                            render();
+                            break;
+                        case "logout": confirmLogout(a); break;
+                        case "delete": confirmDeleteAccount(a); break;
+                        default: break;
+                    }
+                });
+                if (j > i) {
+                    LinearLayout.LayoutParams lp = Ui.weight();
+                    lp.leftMargin = Ui.dp(this, 8);
+                    b.setLayoutParams(lp);
+                    row.addView(b);
+                } else {
+                    row.addView(b, Ui.weight());
+                }
+            }
+            col.addView(row);
+        }
+        AlertDialog dlg = dialog("Detail akun")
+                .setView(dialogScroll(col))
+                .setNegativeButton("Tutup", null)
+                .create();
+        holder[0] = dlg;
+        dlg.show();
+    }
+
+    /** Adapter panel RecyclerView+DiffUtil: HUB vertikal, rel
+     *  perpindahan horizontal, kartu dashboard Akun. Tick status
+     *  hanya me-rebind panel yang isinya berubah. */
+    private final class HubPanelAdapter
+            extends RecyclerView.Adapter<HubPanelAdapter.Holder> {
+        static final int MODE_HUB = 0;
+        static final int MODE_RAIL = 1;
+        static final int MODE_ACCOUNT = 2;
+        private final int mode;
+        private List<HubPolicy.Panel> items = new ArrayList<>();
+
+        HubPanelAdapter(int mode) { this.mode = mode; }
+
+        final class Holder extends RecyclerView.ViewHolder {
+            Holder(View itemView) { super(itemView); }
+        }
+
+        void submit(List<HubPolicy.Panel> next) {
+            List<HubPolicy.Panel> old = items;
+            DiffUtil.DiffResult diff = DiffUtil.calculateDiff(
+                    new DiffUtil.Callback() {
+                        @Override
+                        public int getOldListSize() { return old.size(); }
+                        @Override
+                        public int getNewListSize() { return next.size(); }
+                        @Override
+                        public boolean areItemsTheSame(int o, int n) {
+                            return old.get(o).id.equals(next.get(n).id);
+                        }
+                        @Override
+                        public boolean areContentsTheSame(int o, int n) {
+                            return old.get(o).contentKey()
+                                    .equals(next.get(n).contentKey())
+                                    && old.get(o).id.equals(activeAccountId)
+                                            == next.get(n).id
+                                                    .equals(activeAccountId);
+                        }
+                    });
+            items = new ArrayList<>(next);
+            diff.dispatchUpdatesTo(this);
+        }
+
+        int indexOf(String id) {
+            for (int i = 0; i < items.size(); i++) {
+                if (items.get(i).id.equals(id)) return i;
+            }
+            return -1;
+        }
+
+        @Override
+        public Holder onCreateViewHolder(ViewGroup parent, int viewType) {
+            FrameLayout host = new FrameLayout(MainActivity.this);
+            host.setLayoutParams(new RecyclerView.LayoutParams(
+                    mode == MODE_RAIL
+                            ? ViewGroup.LayoutParams.WRAP_CONTENT
+                            : ViewGroup.LayoutParams.MATCH_PARENT,
+                    ViewGroup.LayoutParams.WRAP_CONTENT));
+            return new Holder(host);
+        }
+
+        @Override
+        public void onBindViewHolder(Holder holder, int position) {
+            FrameLayout host = (FrameLayout) holder.itemView;
+            host.removeAllViews();
+            HubPolicy.Panel p = items.get(position);
+            Store.Account a = store.byId(p.id);
+            if (a == null) return;
+            View row = mode == MODE_RAIL ? railCell(p, a)
+                    : mode == MODE_ACCOUNT ? accountPanelRow(p, a)
+                    : hubPanelRow(p, a);
+            attach(host, row);
+        }
+
+        @Override
+        public int getItemCount() { return items.size(); }
+    }
+
+    private View hubPanelRow(HubPolicy.Panel p, Store.Account a) {
+        boolean current = discussionRunning
+                && a.id.equals(discCurrentAccountId);
+        LinearLayout row = Ui.row(this);
+        int border = p.status() == HubPolicy.Status.PENDING
+                ? pal.warn
+                : current || a.id.equals(activeAccountId)
+                        ? pal.accent : pal.border;
+        row.setBackground(Ui.rounded(pal.surface, border, 16, this));
+        row.setPadding(Ui.dp(this, 10), Ui.dp(this, 8),
+                Ui.dp(this, 10), Ui.dp(this, 8));
+        row.addView(ringAvatar(a, 32));
+        LinearLayout texts = Ui.column(this);
+        texts.setPadding(Ui.dp(this, 10), 0, Ui.dp(this, 6), 0);
+        LinearLayout nameRow = Ui.row(this);
+        nameRow.addView(Ui.text(this, a.name
+                + (current ? "  · giliran sekarang" : ""),
+                14, pal.text, true));
+        if (a.id.equals(activeAccountId)) {
+            nameRow.addView(smallChip("AKTIF", pal.onAccent, pal.accent));
+        }
+        if (p.automationOn) {
+            nameRow.addView(smallChip("⚡", pal.accent, pal.surfaceAlt));
+        }
+        texts.addView(nameRow);
+        texts.addView(Ui.text(this, p.statusLabel() + " · "
+                + Ui.relativeTime(a.lastActiveAt), 12,
+                panelStatusColor(p), false));
+        if (!p.snippet.isEmpty()) {
+            TextView snip = Ui.text(this, "“" + p.snippet + "”",
+                    12, pal.muted, false);
+            snip.setSingleLine(true);
+            snip.setEllipsize(android.text.TextUtils.TruncateAt.END);
+            texts.addView(snip);
+        }
+        row.addView(texts, Ui.weight());
+        row.addView(Ui.text(this, "›", 18, pal.muted, true));
+        LinearLayout.LayoutParams lp = Ui.matchWrap();
+        lp.bottomMargin = Ui.dp(this, 6);
+        row.setLayoutParams(lp);
+        row.setOnClickListener(v -> openAccount(a.id));
+        row.setOnLongClickListener(v -> {
+            showAccountDetail(a);
+            return true;
+        });
+        return row;
+    }
+
+    private View railCell(HubPolicy.Panel p, Store.Account a) {
+        boolean active = a.id.equals(activeAccountId);
+        LinearLayout cell = Ui.column(this);
+        cell.setGravity(Gravity.CENTER_HORIZONTAL);
+        cell.setBackground(Ui.rounded(
+                active ? pal.surfaceAlt : pal.surface,
+                active ? pal.accent : pal.border, 14, this));
+        cell.setPadding(Ui.dp(this, 8), Ui.dp(this, 6),
+                Ui.dp(this, 8), Ui.dp(this, 6));
+        cell.addView(ringAvatar(a, 28));
+        TextView name = Ui.text(this, a.name, 11, pal.text, active);
+        name.setSingleLine(true);
+        name.setEllipsize(android.text.TextUtils.TruncateAt.END);
+        name.setGravity(Gravity.CENTER);
+        name.setMaxWidth(Ui.dp(this, 72));
+        cell.addView(name);
+        TextView st = Ui.text(this, p.statusLabel(), 9,
+                panelStatusColor(p), false);
+        st.setSingleLine(true);
+        st.setGravity(Gravity.CENTER);
+        st.setMaxWidth(Ui.dp(this, 72));
+        cell.addView(st);
+        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT);
+        lp.rightMargin = Ui.dp(this, 6);
+        cell.setLayoutParams(lp);
+        cell.setOnClickListener(v -> {
+            if (!a.id.equals(activeAccountId)) openAccount(a.id);
+        });
+        cell.setOnLongClickListener(v -> {
+            showAccountDetail(a);
+            return true;
+        });
+        return cell;
+    }
+
+    private View accountPanelRow(HubPolicy.Panel p, Store.Account a) {
+        boolean compact = store.accounts.size() > 12;
+        LinearLayout row = Ui.row(this);
+        row.setBackground(Ui.rounded(pal.surface,
+                a.id.equals(activeAccountId) ? pal.accent : pal.border,
+                18, this));
+        row.setPadding(Ui.dp(this, 12), Ui.dp(this, compact ? 6 : 10),
+                Ui.dp(this, 8), Ui.dp(this, compact ? 6 : 10));
+        row.addView(ringAvatar(a, compact ? 30 : 38));
+        LinearLayout texts = Ui.column(this);
+        texts.setPadding(Ui.dp(this, 12), 0, Ui.dp(this, 6), 0);
+        LinearLayout nameRow = Ui.row(this);
+        nameRow.addView(Ui.text(this, a.name, 15, pal.text, true));
+        if (a.id.equals(activeAccountId)) {
+            nameRow.addView(smallChip("AKTIF", pal.onAccent, pal.accent));
+        }
+        if (a.pinned) {
+            nameRow.addView(smallChip("PIN", pal.text, pal.surfaceAlt));
+        }
+        texts.addView(nameRow);
+        String sub = p.statusLabel() + " · "
+                + Ui.relativeTime(a.lastActiveAt)
+                + (a.note.isEmpty() ? "" : " · " + a.note);
+        TextView subView = Ui.text(this, sub, 12,
+                panelStatusColor(p), false);
+        subView.setSingleLine(true);
+        subView.setEllipsize(android.text.TextUtils.TruncateAt.END);
+        texts.addView(subView);
+        if (!compact && anyAutomation(a)) {
+            texts.addView(Ui.text(this, "⚡ " + automationSummary(a),
+                    11, pal.accent, false));
+        }
+        row.addView(texts, Ui.weight());
+        TextView menu = Ui.text(this, "⋮", 22, pal.muted, true);
+        menu.setPadding(Ui.dp(this, 12), Ui.dp(this, 10),
+                Ui.dp(this, 8), Ui.dp(this, 10));
+        menu.setOnClickListener(v -> showAccountDetail(a));
+        row.addView(menu);
+        LinearLayout.LayoutParams lp = Ui.matchWrap();
+        lp.bottomMargin = Ui.dp(this, 8);
+        row.setLayoutParams(lp);
+        row.setOnClickListener(v -> openAccount(a.id));
+        row.setOnLongClickListener(v -> {
+            showAccountDetail(a);
+            return true;
+        });
+        return row;
+    }
+
 
     private String towerStatus(Store.Account a) {
         if ("working".equals(a.botState)) return "● Bekerja";
@@ -3767,161 +5112,6 @@ public class MainActivity extends AppCompatActivity {
                         : ""));
     }
 
-    private View towerCard() {
-        CardLayout c = card();
-        c.addView(Ui.text(this, "HUB — Menara Tim", 16, pal.text, true));
-        TextView stats = Ui.text(this, hubStatsText(), 13, pal.text, false);
-        stats.setTag("hubStats");
-        stats.setPadding(0, Ui.dp(this, 4), 0, Ui.dp(this, 6));
-        c.addView(stats);
-        LinearLayout hubBtns = Ui.row(this);
-        MaterialButton warmBtn = primaryButton(
-                warmUpRunning ? "Batalkan warming up" : "Panaskan sesi");
-        warmBtn.setOnClickListener(v -> {
-            if (warmUpRunning) { stopWarmUp(true); render(); }
-            else startWarmUp();
-        });
-        hubBtns.addView(warmBtn, Ui.weight());
-        if (!pendingOpenQueue.isEmpty()) {
-            MaterialButton cancelQueue = ghostButton(
-                    "Batalkan antrean (" + pendingOpenQueue.size() + ")");
-            cancelQueue.setOnClickListener(v -> {
-                pendingOpenQueue.clear();
-                toast("Antrean buka akun dibatalkan");
-                render();
-            });
-            LinearLayout.LayoutParams clp = Ui.wrapWrap();
-            clp.leftMargin = Ui.dp(this, 8);
-            cancelQueue.setLayoutParams(clp);
-            hubBtns.addView(cancelQueue);
-        }
-        c.addView(hubBtns);
-        boolean approveRunning = approveAllSweep != null
-                && approveAllSweep.isRunning();
-        MaterialButton approveAllBtn = primaryButton(approveRunning
-                ? "Stop setujui semua izin"
-                : "✓ Setujui semua izin");
-        approveAllBtn.setOnClickListener(v -> {
-            if (approveAllSweep != null && approveAllSweep.isRunning()) {
-                stopApproveAll(true);
-                render();
-            } else {
-                confirmApproveAll();
-            }
-        });
-        LinearLayout.LayoutParams aalp = Ui.matchWrap();
-        aalp.topMargin = Ui.dp(this, 8);
-        approveAllBtn.setLayoutParams(aalp);
-        c.addView(approveAllBtn);
-        TextView approveStatus = Ui.text(this,
-                approveAllStatus.isEmpty()
-                        ? "Satu ketuk memeriksa semua akun satu per satu "
-                                + "di latar dan menyetujui kartu izin di "
-                                + "chat yang termuat, tanpa pindah akun. "
-                                + "Kartu sensitif dilewati."
-                        : approveAllStatus,
-                12, pal.muted, false);
-        approveStatus.setTag("approveAllStatus");
-        approveStatus.setPadding(0, Ui.dp(this, 6), 0, 0);
-        c.addView(approveStatus);
-        c.addView(automationQuickSection());
-        TextView warmStatus = Ui.text(this,
-                warmUpStatus.isEmpty()
-                        ? "Panaskan sesi membuka akun terakhir aktif "
-                                + "bergiliran di latar sampai batas preset."
-                        : warmUpStatus,
-                12, pal.muted, false);
-        warmStatus.setTag("warmUpStatus");
-        warmStatus.setPadding(0, Ui.dp(this, 6), 0, Ui.dp(this, 8));
-        c.addView(warmStatus);
-        TextView hint = Ui.text(this,
-                "Satu panel per akun, akun tidak dibatasi. Ketuk panel "
-                        + "untuk membuka akunnya.",
-                12, pal.muted, false);
-        hint.setPadding(0, Ui.dp(this, 2), 0, Ui.dp(this, 10));
-        c.addView(hint);
-        // Cuplikan terakhir per penulis dihitung sekali (panel ringan
-        // untuk 50+ akun, bukan pindai pesan per panel).
-        java.util.Map<String, String> snippets = new java.util.HashMap<>();
-        for (int i = team.messages.size() - 1; i >= 0; i--) {
-            TeamData.Message m = team.messages.get(i);
-            if (!snippets.containsKey(m.author)) {
-                String t = m.text.replaceAll("\\s+", " ").trim();
-                snippets.put(m.author,
-                        t.length() > 90 ? t.substring(0, 90) + "…" : t);
-            }
-        }
-        if (store.accounts.isEmpty()) {
-            c.addView(Ui.text(this, "Belum ada akun. Tambah akun dulu di tab Akun.",
-                    13, pal.muted, false));
-        }
-        // Top floor first: last account on top, first account at 1F.
-        for (int i = store.accounts.size() - 1; i >= 0; i--) {
-            Store.Account a = store.accounts.get(i);
-            boolean current = discussionRunning && a.id.equals(discCurrentAccountId);
-            LinearLayout floor = Ui.row(this);
-            floor.setBackground(Ui.rounded(
-                    current ? pal.surfaceAlt : pal.surface,
-                    current ? pal.accent : pal.border, 10, this));
-            floor.setPadding(Ui.dp(this, 10), Ui.dp(this, 8),
-                    Ui.dp(this, 10), Ui.dp(this, 8));
-            TextView floorLabel = Ui.text(this, (i + 1) + "F", 13, pal.accent, true);
-            floorLabel.setPadding(0, 0, Ui.dp(this, 10), 0);
-            floor.addView(floorLabel);
-            floor.addView(Ui.avatar(this, a.name, a.color, 30));
-            LinearLayout texts = Ui.column(this);
-            texts.setPadding(Ui.dp(this, 10), 0, Ui.dp(this, 6), 0);
-            texts.addView(Ui.text(this,
-                    a.name + (current ? "  · giliran sekarang" : ""),
-                    14, pal.text, true));
-            TextView status = Ui.text(this, towerStatus(a), 12, statusColor(a), false);
-            status.setTag("floorStatus:" + a.id);
-            texts.addView(status);
-            String snippet = snippets.getOrDefault(a.name, "");
-            if (!snippet.isEmpty()) {
-                TextView snip = Ui.text(this, "“" + snippet + "”", 12, pal.muted, false);
-                snip.setSingleLine(true);
-                snip.setEllipsize(android.text.TextUtils.TruncateAt.END);
-                snip.setTag("floorSnippet:" + a.id);
-                texts.addView(snip);
-            }
-            floor.addView(texts, Ui.weight());
-            floor.addView(Ui.text(this, "›", 18, pal.muted, true));
-            LinearLayout.LayoutParams lp = Ui.matchWrap();
-            lp.bottomMargin = Ui.dp(this, 6);
-            floor.setLayoutParams(lp);
-            floor.setOnClickListener(v -> openAccount(a.id));
-            c.addView(floor);
-        }
-        if (discussionRunning) {
-            TextView st = Ui.text(this, discStatus, 13, pal.text, false);
-            st.setTag("discStatus");
-            st.setPadding(0, Ui.dp(this, 6), 0, Ui.dp(this, 8));
-            c.addView(st);
-            MaterialButton stop = ghostButton("Stop diskusi");
-            stop.setTextColor(pal.danger);
-            stop.setOnClickListener(v -> stopDiscussionByUser());
-            c.addView(stop, Ui.matchWrap());
-        } else {
-            MaterialButton start = primaryButton("Diskusi 2 akun");
-            start.setOnClickListener(v -> {
-                TeamData.Room room = team.roomById(selectedRoomId);
-                if (room != null) showDiscussionDialog(room);
-            });
-            LinearLayout.LayoutParams lp = Ui.matchWrap();
-            lp.topMargin = Ui.dp(this, 6);
-            start.setLayoutParams(lp);
-            c.addView(start);
-            TextView note = Ui.text(this,
-                    "Dua akun saling membalas otomatis bergantian, transkripnya "
-                            + "muncul di ruangan terpilih.",
-                    12, pal.muted, false);
-            note.setPadding(0, Ui.dp(this, 6), 0, 0);
-            c.addView(note);
-        }
-        return c;
-    }
-
     private void showDiscussionDialog(TeamData.Room room) {
         if (discussionRunning) {
             toast("Diskusi sedang berjalan — Stop dulu bila mau mulai yang baru");
@@ -3944,25 +5134,28 @@ public class MainActivity extends AppCompatActivity {
         col.setPadding(Ui.dp(this, 20), Ui.dp(this, 8), Ui.dp(this, 20), 0);
         col.addView(Ui.text(this, "Akun A (membuka diskusi)", 13, pal.muted, true));
         RadioGroup groupA = new RadioGroup(this);
+        boolean firstA = true;
         for (Store.Account a : store.accounts) {
-            MaterialRadioButton rb = new MaterialRadioButton(this);
-            rb.setText(a.name + "  ·  " + towerStatus(a));
-            rb.setTextColor(pal.text);
+            // WAJIB helper radio() ber-ID: RadioGroup melacak pilihan
+            // lewat view ID; tanpa ID checkedTag null dan diskusi
+            // tidak bisa dimulai (audit v4.3.0).
+            MaterialRadioButton rb = radio(
+                    a.name + "  ·  " + towerStatus(a), firstA);
+            firstA = false;
             rb.setTag(a.id);
             groupA.addView(rb);
         }
-        ((MaterialRadioButton) groupA.getChildAt(0)).setChecked(true);
         col.addView(groupA);
         col.addView(Ui.text(this, "Akun B (menanggapi)", 13, pal.muted, true));
         RadioGroup groupB = new RadioGroup(this);
+        int idxB = 0;
         for (Store.Account a : store.accounts) {
-            MaterialRadioButton rb = new MaterialRadioButton(this);
-            rb.setText(a.name + "  ·  " + towerStatus(a));
-            rb.setTextColor(pal.text);
+            MaterialRadioButton rb = radio(
+                    a.name + "  ·  " + towerStatus(a), idxB == 1);
+            idxB++;
             rb.setTag(a.id);
             groupB.addView(rb);
         }
-        ((MaterialRadioButton) groupB.getChildAt(1)).setChecked(true);
         col.addView(groupB);
         TextInputEditText topic = input("Topik/tugas, mis. Rancang ide konten minggu ini",
                 "", true);
@@ -3972,11 +5165,8 @@ public class MainActivity extends AppCompatActivity {
         RadioGroup turns = new RadioGroup(this);
         turns.setOrientation(RadioGroup.HORIZONTAL);
         for (int n : new int[]{2, 4, 6}) {
-            MaterialRadioButton rb = new MaterialRadioButton(this);
-            rb.setText(String.valueOf(n));
-            rb.setTextColor(pal.text);
+            MaterialRadioButton rb = radio(String.valueOf(n), n == 4);
             rb.setTag(n);
-            rb.setChecked(n == 4);
             turns.addView(rb);
         }
         col.addView(turns);
@@ -4044,6 +5234,18 @@ public class MainActivity extends AppCompatActivity {
 
     private void startDiscussion(TeamData.Room room, String aId, String bId,
                                  String topic, int totalTurns) {
+        // Gerbang pra-kirim: kedua peserta diverifikasi dulu.
+        for (String pid : new String[]{aId, bId}) {
+            Store.Account pa = store.byId(pid);
+            PreSendGate.Result r = gatePre(
+                    PreSendGate.Action.DISCUSSION, pa);
+            if (!r.pass) {
+                toastLong("Diskusi tidak dimulai: gerbang pra-kirim "
+                        + "menolak " + (pa != null ? pa.name : pid)
+                        + " — " + r.reasonText() + ".");
+                return;
+            }
+        }
         discussionSession++;
         final int session = discussionSession;
         discussionRunning = true;
@@ -4208,11 +5410,27 @@ public class MainActivity extends AppCompatActivity {
                         () -> waitDiscussionReady(session, targetId, deadlineMs), 1200);
                 return;
             }
-            if (!probe.optBoolean("composerEmpty")) {
+            // Gerbang fase halaman: probe nyata menentukan, draf
+            // tidak pernah ditimpa.
+            PreSendGate.Signals gs = new PreSendGate.Signals();
+            gs.accountExists = true;
+            gs.probeKnown = true;
+            gs.needsLogin = probe.optBoolean("needsAuth");
+            gs.loginVerified = !gs.needsLogin;
+            gs.guardSensitiveOn = target.guardSensitive;
+            gs.slotAvailable = true;
+            gs.composerPresent = probe.optBoolean("composer");
+            gs.composerEmpty = probe.optBoolean("composerEmpty");
+            gs.working = probe.optBoolean("working");
+            gs.pendingApproval = probe.optBoolean("pendingApproval");
+            PreSendGate.Result gr = PreSendGate.evaluate(
+                    PreSendGate.Action.DISCUSSION,
+                    PreSendGate.Phase.IN_PAGE, gs);
+            if (!gr.pass) {
                 endDiscussion("Diskusi berhenti di giliran " + discTurn + "/"
-                        + discTotalTurns + ": kolom chat akun " + target.name
-                        + " berisi draf yang belum terkirim, jadi tidak ditimpa. "
-                        + "Kirim atau kosongkan draf itu, lalu mulai lagi.", false);
+                        + discTotalTurns + ": gerbang pra-kirim menolak akun "
+                        + target.name + " — " + gr.reasonText()
+                        + ". Selesaikan itu dulu, lalu mulai lagi.", false);
                 return;
             }
             String baseline = probe.optString("lastReply", "");
@@ -4706,6 +5924,47 @@ public class MainActivity extends AppCompatActivity {
                 12, pal.muted, false);
         membersText.setPadding(0, Ui.dp(this, 3), 0, Ui.dp(this, 10));
         c.addView(membersText);
+        // Avatar pasangan anggota + chip identitas pengirim.
+        LinearLayout pairRow = Ui.row(this);
+        int shown = 0;
+        for (Store.Account a : members) {
+            if (shown++ >= 6) break;
+            View av = ringAvatar(a, 24);
+            LinearLayout.LayoutParams alp = new LinearLayout.LayoutParams(
+                    Ui.dp(this, 30), Ui.dp(this, 30));
+            alp.rightMargin = Ui.dp(this, 4);
+            av.setLayoutParams(alp);
+            pairRow.addView(av);
+        }
+        Store.Account sender = identityAccount();
+        TextView senderChip = Ui.text(this, sender != null
+                        ? "Mengirim sebagai " + sender.name
+                                + " — ketuk untuk ganti"
+                        : "Belum ada akun pengirim",
+                12, pal.accent, true);
+        senderChip.setBackground(Ui.rounded(pal.surfaceAlt,
+                pal.border, 20, this));
+        senderChip.setPadding(Ui.dp(this, 12), Ui.dp(this, 7),
+                Ui.dp(this, 12), Ui.dp(this, 7));
+        senderChip.setOnClickListener(v -> showAccountPicker());
+        pairRow.addView(senderChip);
+        LinearLayout.LayoutParams prlp = Ui.matchWrap();
+        prlp.bottomMargin = Ui.dp(this, 10);
+        pairRow.setLayoutParams(prlp);
+        c.addView(pairRow);
+        if (discussionRunning) {
+            TextView disc = Ui.text(this, discStatus, 13, pal.text, false);
+            disc.setTag("discStatus");
+            c.addView(disc);
+            MaterialButton stopDisc = ghostButton("■ Berhenti diskusi");
+            stopDisc.setTextColor(pal.danger);
+            stopDisc.setOnClickListener(v -> stopDiscussionByUser());
+            LinearLayout.LayoutParams sdlp = Ui.matchWrap();
+            sdlp.topMargin = Ui.dp(this, 6);
+            sdlp.bottomMargin = Ui.dp(this, 10);
+            stopDisc.setLayoutParams(sdlp);
+            c.addView(stopDisc);
+        }
 
         List<TeamData.Message> msgs = team.messagesIn(room.id);
         if (msgs.isEmpty()) {
@@ -4721,8 +5980,15 @@ public class MainActivity extends AppCompatActivity {
                     mine ? pal.surfaceAlt : pal.surface, pal.border, 12, this));
             bubble.setPadding(Ui.dp(this, 10), Ui.dp(this, 7),
                     Ui.dp(this, 10), Ui.dp(this, 7));
+            int authorColor = pal.accent;
+            for (Store.Account a : store.accounts) {
+                if (a.name.equals(m.author)) {
+                    authorColor = a.color;
+                    break;
+                }
+            }
             bubble.addView(Ui.text(this, m.author + " · " + Ui.relativeTime(m.ts),
-                    11, pal.accent, true));
+                    11, authorColor, true));
             TextView body = Ui.text(this, m.text, 14, pal.text, false);
             body.setPadding(0, Ui.dp(this, 2), 0, 0);
             bubble.addView(body);
@@ -4775,12 +6041,20 @@ public class MainActivity extends AppCompatActivity {
             if (lower.contains("@" + a.name.toLowerCase(Locale.ROOT))) targets.add(a);
         }
         if (targets.isEmpty()) targets = members;
+        List<String> targetIds = new ArrayList<>();
+        for (Store.Account a : targets) targetIds.add(a.id);
+        List<String> keptIds = gateFilterBroadcast(targetIds);
+        if (keptIds.isEmpty()) {
+            toastLong("Pesan tidak diteruskan: semua akun tujuan "
+                    + "gagal gerbang pra-kirim.");
+            return;
+        }
         team.addMessage(room.id, "Saya", text);
         broadcastQueue.clear();
-        for (Store.Account a : targets) broadcastQueue.add(a.id);
+        broadcastQueue.addAll(keptIds);
         broadcastPrompt = "[Ruang " + room.name + "] " + text;
         broadcastIndex = 0;
-        toast("Meneruskan ke " + targets.size() + " akun — tekan Kirim di tiap akun");
+        toast("Meneruskan ke " + keptIds.size() + " akun — tekan Kirim di tiap akun");
         openBroadcastStep();
     }
 
@@ -4953,9 +6227,31 @@ public class MainActivity extends AppCompatActivity {
     }
 
     private View approvalCard() {
+        // Expired pending rows (>1 jam tanpa laporan ulang) and any
+        // duplicates left by older versions are cleaned on sight.
+        if (team.migrateApprovals(System.currentTimeMillis()) > 0) {
+            team.save();
+        }
         CardLayout c = card();
         LinearLayout header = Ui.row(this);
         header.addView(Ui.text(this, "Approval Izin", 16, pal.text, true), Ui.weight());
+        if (!team.approvals.isEmpty()) {
+            MaterialButton clear = ghostButton("Bersihkan semua");
+            clear.setTextColor(pal.danger);
+            clear.setOnClickListener(v -> new MaterialAlertDialogBuilder(this)
+                    .setTitle("Bersihkan semua approval?")
+                    .setMessage(team.approvals.size()
+                            + " entri Approval Izin dihapus. Akun, sesi, "
+                            + "dan pengaturan tidak disentuh.")
+                    .setNegativeButton("Batal", null)
+                    .setPositiveButton("Hapus semua", (d, w) -> {
+                        int n = team.clearApprovals();
+                        toast(n + " entri approval dihapus");
+                        render();
+                    })
+                    .show());
+            header.addView(clear);
+        }
         MaterialButton add = ghostButton("+ Minta izin");
         add.setOnClickListener(v -> showApprovalDialog());
         header.addView(add);
@@ -4974,7 +6270,9 @@ public class MainActivity extends AppCompatActivity {
             item.setPadding(Ui.dp(this, 12), Ui.dp(this, 10),
                     Ui.dp(this, 12), Ui.dp(this, 10));
             Store.Account target = store.byId(a.accountId);
-            item.addView(Ui.text(this, a.title, 15, pal.text, true));
+            item.addView(Ui.text(this, a.title
+                    + (a.repeats > 1 ? "  (×" + a.repeats + ")" : ""),
+                    15, pal.text, true));
             String detail = a.detail
                     + (target != null ? "\nAkun: " + target.name : "")
                     + "\nStatus: " + a.status + " · " + Ui.relativeTime(a.ts);
@@ -5005,7 +6303,24 @@ public class MainActivity extends AppCompatActivity {
                     render();
                 });
                 btns.addView(reject, Ui.weight());
+                MaterialButton delete = ghostButton("Hapus");
+                delete.setTextColor(pal.danger);
+                delete.setOnClickListener(v -> {
+                    team.removeApproval(a.id);
+                    toast("Entri approval dihapus");
+                    render();
+                });
+                btns.addView(delete, Ui.weight());
                 item.addView(btns);
+            } else {
+                MaterialButton delete = ghostButton("Hapus");
+                delete.setTextColor(pal.danger);
+                delete.setOnClickListener(v -> {
+                    team.removeApproval(a.id);
+                    toast("Entri approval dihapus");
+                    render();
+                });
+                item.addView(delete);
             }
             LinearLayout.LayoutParams lp = Ui.matchWrap();
             lp.topMargin = Ui.dp(this, 8);
@@ -5013,12 +6328,6 @@ public class MainActivity extends AppCompatActivity {
             c.addView(item);
         }
         return c;
-    }
-
-    private void trimApprovals() {
-        while (team.approvals.size() > 200) {
-            team.approvals.remove(team.approvals.size() - 1);
-        }
     }
 
     private void showApprovalDialog() {
@@ -5052,9 +6361,7 @@ public class MainActivity extends AppCompatActivity {
                 if (r.isChecked()) a.accountId = (String) r.getTag();
             }
             a.ts = System.currentTimeMillis();
-            team.approvals.add(0, a);
-            trimApprovals();
-            team.save();
+            team.addApproval(a);
             render();
             return true;
         });
@@ -5420,10 +6727,24 @@ public class MainActivity extends AppCompatActivity {
     private void finishOpenAccount(String accountId) {
         Store.Account a = store.byId(accountId);
         if (a == null) return;
+        // Balapan ganti akun (audit MEDIUM): load pertama ditunda
+        // sampai proxy akun ini selesai diterapkan, agar halaman
+        // tidak termuat lewat proxy akun sebelumnya/langsung.
+        if (!proxyRuleFor(a).equals(appliedProxy)
+                || pendingProxyRule != null) {
+            applyProxyForAccount(a, false,
+                    () -> finishOpenAccountNow(accountId));
+            return;
+        }
+        finishOpenAccountNow(accountId);
+    }
+
+    private void finishOpenAccountNow(String accountId) {
+        Store.Account a = store.byId(accountId);
+        if (a == null) return;
         activeAccountId = accountId;
         a.lastActiveAt = System.currentTimeMillis();
         store.recordOpen(accountId);
-        applyProxyForAccount(a);
         store.saveAccounts();
         store.setLastAccountId(accountId);
         getOrCreateWebView(a);
@@ -5444,20 +6765,33 @@ public class MainActivity extends AppCompatActivity {
     }
 
     private boolean isTabProtected(String id) {
-        if (id.equals(activeAccountId)) return true;
-        if (id.equals(approveAllCurrentId)) return true;
-        Store.Account a = store.byId(id);
-        if (a != null && "working".equals(a.botState)) return true;
-        if (discussionRunning && (id.equals(discCurrentAccountId)
-                || id.equals(discAccountAId)
-                || id.equals(discAccountBId))) return true;
-        if (id.equals(pendingFillAccountId)) return true;
+        List<String> working = new ArrayList<>();
+        for (Store.Account a : store.accounts) {
+            if ("working".equals(a.botState)) working.add(a.id);
+        }
+        List<String> discussion = new ArrayList<>();
+        if (discussionRunning) {
+            if (discCurrentAccountId != null) discussion.add(discCurrentAccountId);
+            if (discAccountAId != null) discussion.add(discAccountAId);
+            if (discAccountBId != null) discussion.add(discAccountBId);
+        }
+        List<String> broadcastRemaining = new ArrayList<>();
         if (broadcastIndex >= 0) {
             for (int i = broadcastIndex; i < broadcastQueue.size(); i++) {
-                if (id.equals(broadcastQueue.get(i))) return true;
+                broadcastRemaining.add(broadcastQueue.get(i));
             }
         }
-        return false;
+        List<String> approveRemaining = new ArrayList<>();
+        if (approveAllCurrentId != null) approveRemaining.add(approveAllCurrentId);
+        if (approveAllSweep != null) {
+            approveRemaining.addAll(approveAllSweep.remainingIds());
+        }
+        List<String> warmRemaining = new ArrayList<>();
+        if (warmUpCurrentId != null) warmRemaining.add(warmUpCurrentId);
+        warmRemaining.addAll(warmUpQueue);
+        return SessionPoolPolicy.isProtected(id, activeAccountId,
+                working, discussion, broadcastRemaining,
+                approveRemaining, warmRemaining, pendingFillAccountId);
     }
 
     private void evictWarmTabs() {
@@ -5518,6 +6852,11 @@ public class MainActivity extends AppCompatActivity {
      *  One at a time: opening it makes it the active account. */
     private void processPendingOpens() {
         if (locked || crashScreenShown || pendingOpenQueue.isEmpty()) return;
+        // Jangan mencuri layar: akun antre hanya dibuka otomatis
+        // saat Aja di HUB (Tim) atau layar akun. Di Prompt/Setelan/
+        // Akun antrean tetap terlihat di HUB dan diproses saat
+        // kembali ke sana (audit v4.3.0).
+        if (screen != Screen.TEAM && screen != Screen.BROWSER) return;
         String head = pendingOpenQueue.peekFirst();
         if (store.byId(head) == null) {
             pendingOpenQueue.pollFirst();
@@ -5563,14 +6902,7 @@ public class MainActivity extends AppCompatActivity {
     }
 
     private String hubStatsText() {
-        return "Akun " + store.accounts.size()
-                + "  ·  Online " + hubOnlineCount() + "/" + store.accounts.size()
-                + "  ·  Bekerja " + hubWorkingCount()
-                + "  ·  Antrean " + hubQueueCount()
-                + "  ·  Izin menunggu " + approveAllKnownPending()
-                + "\nSesi aktif " + pool.size() + "/" + effectiveMaxWarm()
-                + " (" + SessionPoolPolicy.presetLabel(store.maxWarmTabs()) + ")"
-                + (multiProfile ? "" : "  ·  mode kompatibilitas: 1 sesi");
+        return hubStripText(hubPanels());
     }
 
     // ---- Warming up: panaskan sesi bergiliran, satu per satu ----
@@ -5609,8 +6941,12 @@ public class MainActivity extends AppCompatActivity {
         }
         warmUpRunning = true;
         warmUpSession++;
-        warmUpStatus = "Warming up: " + warmUpQueue.size()
-                + " sesi, satu per satu…";
+        warmUpTotal = warmUpQueue.size();
+        warmUpDone = 0;
+        warmUpCurrentId = null;
+        warmUpStatus = "Warming up "
+                + HubPolicy.warmProgress(warmUpDone, warmUpTotal)
+                + ": " + warmUpTotal + " sesi, satu per satu…";
         if (screen == Screen.TEAM) render();
         warmUpStep(warmUpSession);
     }
@@ -5622,23 +6958,57 @@ public class MainActivity extends AppCompatActivity {
                 || SessionPoolPolicy.freeSlots(pool.size(), effectiveMaxWarm()) <= 0) {
             warmUpRunning = false;
             warmUpQueue.clear();
-            warmUpStatus = "Warming up selesai: sesi aktif " + pool.size()
+            warmUpCurrentId = null;
+            warmUpStatus = "Warming up selesai "
+                    + HubPolicy.warmProgress(warmUpDone, warmUpTotal)
+                    + ": sesi aktif " + pool.size()
                     + "/" + effectiveMaxWarm() + ".";
+            restoreActiveProxy();
             if (screen == Screen.TEAM) render();
             return;
         }
         String id = warmUpQueue.remove(0);
         Store.Account a = store.byId(id);
         if (a == null || pool.containsKey(id)) {
+            warmUpDone++;
             handler.postDelayed(() -> warmUpStep(session), 300);
             return;
         }
-        warmUpStatus = "Warming up: memanaskan " + a.name + "… ("
-                + (warmUpQueue.size()) + " lagi)";
+        warmUpCurrentId = id;
+        warmUpStatus = "Warming up "
+                + HubPolicy.warmProgress(warmUpDone, warmUpTotal)
+                + ": memanaskan " + a.name + "…";
         updateWarmUpUi();
+        // Proxy akun ini dipasang dulu (v4.3.1): tab latar tidak
+        // termuat tertunda selamanya dan tidak lewat jalur salah.
+        ensureProxyForBackground(a,
+                () -> warmUpCreateTab(session, a),
+                () -> {
+                    if (!warmUpRunning || session != warmUpSession) return;
+                    warmUpDone++;
+                    warmUpCurrentId = null;
+                    warmUpStatus = "Warming up "
+                            + HubPolicy.warmProgress(
+                                    warmUpDone, warmUpTotal)
+                            + ": " + a.name + " dilewati, proxy "
+                            + "tidak terpasang (tidak dimuat lewat "
+                            + "jalur lain).";
+                    updateWarmUpUi();
+                    handler.postDelayed(() -> warmUpStep(session), 600);
+                });
+    }
+
+    private void warmUpCreateTab(int session, Store.Account a) {
+        if (!warmUpRunning || session != warmUpSession) return;
+        if (locked || crashScreenShown) { stopWarmUp(false); return; }
         getOrCreateWebView(a);
         parkWarmTabs();
         applyTabPowerPolicy();
+        warmUpDone++;
+        warmUpStatus = "Warming up "
+                + HubPolicy.warmProgress(warmUpDone, warmUpTotal)
+                + ": " + a.name + " hangat"
+                + (warmUpQueue.isEmpty() ? "" : ", lanjut berikutnya…");
         updateWarmUpUi();
         // Satu per satu dengan jeda muat, bukan serentak: HP kelas
         // bawah tidak dihantam banyak WebView sekaligus.
@@ -5650,9 +7020,13 @@ public class MainActivity extends AppCompatActivity {
         warmUpRunning = false;
         warmUpSession++;
         warmUpQueue.clear();
-        warmUpStatus = "Warming up berhenti. Sesi aktif " + pool.size()
+        warmUpCurrentId = null;
+        warmUpStatus = "Warming up berhenti "
+                + HubPolicy.warmProgress(warmUpDone, warmUpTotal)
+                + ". Sesi aktif " + pool.size()
                 + "/" + effectiveMaxWarm() + ".";
         if (notify) toast("Warming up dibatalkan");
+        restoreActiveProxy();
         updateWarmUpUi();
     }
 
@@ -5663,6 +7037,9 @@ public class MainActivity extends AppCompatActivity {
             View stats = content.findViewWithTag("hubStats");
             if (stats instanceof TextView) {
                 ((TextView) stats).setText(hubStatsText());
+            }
+            if (teamHubMode && hubAdapter != null) {
+                hubAdapter.submit(hubVisiblePanels());
             }
         }
     }
@@ -5679,8 +7056,10 @@ public class MainActivity extends AppCompatActivity {
     private String approveAllCurrentId;
     private String approveAllStatus = "";
     private long approveAllDeadline;
+    private long approveAllHardDeadline;
     private int approveAllProbes;
     private int approveAllClicks;
+    private int approveAllReviewClicks;
     private boolean approveAllSawPending;
 
     private List<ApproveAllPolicy.Candidate> approveAllCandidates() {
@@ -5792,6 +7171,14 @@ public class MainActivity extends AppCompatActivity {
     private void approveAllStep(int session) {
         if (session != approveAllSession || approveAllSweep == null
                 || !approveAllSweep.isRunning()) return;
+        if (approveAllSweep.isStopRequested()) {
+            String cur = approveAllSweep.current();
+            Store.Account ca = cur == null ? null : store.byId(cur);
+            approveAllFinishAccount(session, cur,
+                    ca != null ? ca.name : "akun",
+                    ApproveAllPolicy.Outcome.STOPPED);
+            return;
+        }
         if (locked || crashScreenShown || isFinishing() || isDestroyed()) {
             approveAllSweep.requestStop();
         }
@@ -5802,19 +7189,60 @@ public class MainActivity extends AppCompatActivity {
                     ApproveAllPolicy.Outcome.NOT_LOADED);
             return;
         }
+        // Gerbang pra-kirim per akun sebelum sesi dibuka/diperiksa.
+        PreSendGate.Result gate = gatePre(
+                PreSendGate.Action.APPROVE_ALL, a);
+        if (!gate.pass) {
+            approveAllFinishAccount(session, id,
+                    a.name + " (" + gate.reasonText() + ")",
+                    ApproveAllPolicy.Outcome.GATE_SKIPPED);
+            return;
+        }
         approveAllCurrentId = id;
         approveAllProbes = 0;
         approveAllClicks = 0;
+        approveAllReviewClicks = 0;
         approveAllSawPending = false;
         boolean warm = pool.containsKey(id);
         // Akun hangat cepat; akun tidur butuh waktu muat halaman.
-        approveAllDeadline = System.currentTimeMillis()
-                + (warm ? 15_000 : 30_000);
+        // Cap keras total per akun: perpanjangan deadline tidak
+        // pernah melewati hard deadline (audit v4.3.0).
+        long nowMs = System.currentTimeMillis();
+        approveAllDeadline = nowMs + (warm ? 15_000 : 30_000);
+        approveAllHardDeadline = nowMs + (warm ? 25_000 : 45_000);
         setApproveAllStatus("Setujui semua izin: "
                 + approveAllSweep.position() + "/" + approveAllSweep.total()
                 + " — memeriksa " + a.name
                 + (warm ? " (tab hangat)…" : " (membuka sesi di latar)…"),
                 true);
+        // Proxy akun ini dipasang dulu (v4.3.1), hangat maupun
+        // tidur: poll/klik tidak pernah lewat proxy akun lain,
+        // dan tab tidur tidak termuat tertunda selamanya.
+        // Gagal = outcome jujur, bukan diproses diam-diam.
+        ensureProxyForBackground(a,
+                () -> approveAllStepAfterProxy(session, id, warm),
+                () -> approveAllFinishAccount(session, id,
+                        a.name + " (proxy tidak terpasang)",
+                        ApproveAllPolicy.Outcome.GATE_SKIPPED));
+    }
+
+    private void approveAllStepAfterProxy(int session, String id,
+                                          boolean warm) {
+        if (session != approveAllSession || approveAllSweep == null
+                || !approveAllSweep.isRunning()) return;
+        if (approveAllSweep.isStopRequested()) {
+            Store.Account sa = store.byId(id);
+            approveAllFinishAccount(session, id,
+                    sa != null ? sa.name : "akun",
+                    ApproveAllPolicy.Outcome.STOPPED);
+            return;
+        }
+        Store.Account a = store.byId(id);
+        if (a == null) {
+            approveAllFinishAccount(session, id, "akun terhapus",
+                    ApproveAllPolicy.Outcome.NOT_LOADED);
+            return;
+        }
         if (!warm) {
             if (!multiProfile
                     && !id.equals(store.liveCookieOwnerId())) {
@@ -5849,6 +7277,15 @@ public class MainActivity extends AppCompatActivity {
         if (session != approveAllSession || approveAllSweep == null
                 || !approveAllSweep.isRunning()) return;
         String id = approveAllCurrentId;
+        // Stop dicek di SETIAP poll (audit v4.3.0): sapuan berhenti
+        // di akun ini, sisa dihitung STOPPED oleh Sweep.
+        if (approveAllSweep.isStopRequested()) {
+            Store.Account sa = id == null ? null : store.byId(id);
+            approveAllFinishAccount(session, id,
+                    sa != null ? sa.name : "akun",
+                    ApproveAllPolicy.Outcome.STOPPED);
+            return;
+        }
         Store.Account a = id == null ? null : store.byId(id);
         WebView wv = id == null ? null : pool.get(id);
         if (a == null || wv == null) {
@@ -5858,16 +7295,23 @@ public class MainActivity extends AppCompatActivity {
             return;
         }
         if (System.currentTimeMillis() > approveAllDeadline) {
+            // Klik saja bukan approved: tanpa probe kartu hilang,
+            // hasil jujurnya UNCONFIRMED/TIMEOUT (decide()).
             approveAllFinishAccount(session, id, a.name,
-                    approveAllClicks > 0
-                            ? ApproveAllPolicy.Outcome.APPROVED
-                            : ApproveAllPolicy.Outcome.TIMEOUT);
+                    ApproveAllPolicy.decide(approveAllSawPending,
+                            approveAllClicks, approveAllReviewClicks,
+                            true, true));
             return;
         }
         evalJs(wv, bridgeCallJs(wv, "__musengProbe"), result -> {
             if (session != approveAllSession || approveAllSweep == null
                     || !approveAllSweep.isRunning()
                     || !id.equals(approveAllCurrentId)) return;
+            if (approveAllSweep.isStopRequested()) {
+                approveAllFinishAccount(session, id, a.name,
+                        ApproveAllPolicy.Outcome.STOPPED);
+                return;
+            }
             JSONObject probe = parseProbe(result);
             if (probe == null) {
                 // Halaman/bridge belum siap: tunggu sampai deadline.
@@ -5884,15 +7328,18 @@ public class MainActivity extends AppCompatActivity {
                 // Dua probe bersih berturut-turut: kartu yang baru
                 // disetujui butuh waktu hilang dari DOM, dan akun
                 // tidur butuh waktu kartunya muncul setelah muat.
-                if (approveAllProbes < 2
-                        || (approveAllSawPending && approveAllClicks == 0)) {
+                if (approveAllProbes < 2) {
                     handler.postDelayed(() -> approveAllPoll(session), 900);
                     return;
                 }
-                approveAllFinishAccount(session, id, a.name,
-                        approveAllClicks > 0
-                                ? ApproveAllPolicy.Outcome.APPROVED
-                                : ApproveAllPolicy.Outcome.NONE);
+                ApproveAllPolicy.Outcome decided = ApproveAllPolicy.decide(
+                        approveAllSawPending, approveAllClicks,
+                        approveAllReviewClicks, false, false);
+                if (decided == null) {
+                    handler.postDelayed(() -> approveAllPoll(session), 900);
+                    return;
+                }
+                approveAllFinishAccount(session, id, a.name, decided);
                 return;
             }
             approveAllSawPending = true;
@@ -5906,18 +7353,29 @@ public class MainActivity extends AppCompatActivity {
                 if (session != approveAllSession || approveAllSweep == null
                         || !approveAllSweep.isRunning()
                         || !id.equals(approveAllCurrentId)) return;
+                if (approveAllSweep.isStopRequested()) {
+                    approveAllFinishAccount(session, id, a.name,
+                            ApproveAllPolicy.Outcome.STOPPED);
+                    return;
+                }
                 String outcome = decodeJsString(r);
                 if ("sensitive".equals(outcome)) {
                     approveAllFinishAccount(session, id, a.name,
                             ApproveAllPolicy.Outcome.SENSITIVE);
                     return;
                 }
-                if ("approved".equals(outcome) || "review".equals(outcome)) {
+                if ("approved".equals(outcome)) {
                     approveAllClicks++;
-                    // Kartu berikutnya (bila ada) ditangani poll
-                    // berikutnya; beri waktu sheet/DOM berubah.
-                    approveAllDeadline = Math.max(approveAllDeadline,
-                            System.currentTimeMillis() + 8_000);
+                    approveAllDeadline = ApproveAllPolicy.capDeadline(
+                            System.currentTimeMillis(), approveAllDeadline,
+                            approveAllHardDeadline);
+                } else if ("review".equals(outcome)) {
+                    // Klik Tinjau BUKAN approved (audit v4.3.0):
+                    // dihitung terpisah, kartu final masih ditunggu.
+                    approveAllReviewClicks++;
+                    approveAllDeadline = ApproveAllPolicy.capDeadline(
+                            System.currentTimeMillis(), approveAllDeadline,
+                            approveAllHardDeadline);
                 }
                 handler.postDelayed(() -> approveAllPoll(session), 1100);
             });
@@ -5939,6 +7397,7 @@ public class MainActivity extends AppCompatActivity {
     }
 
     private void finishApproveAll() {
+        restoreActiveProxy();
         String summary = approveAllSweep != null
                 ? approveAllSweep.summary() : "";
         List<String> log = approveAllSweep != null
@@ -5960,9 +7419,7 @@ public class MainActivity extends AppCompatActivity {
                     + "bisa disetujui dari latar.";
             entry.status = "disetujui";
             entry.ts = System.currentTimeMillis();
-            team.approvals.add(0, entry);
-            trimApprovals();
-            team.save();
+            team.addApproval(entry);
         } catch (Throwable ignored) { }
         if (screen == Screen.TEAM) render();
         handler.post(this::processPendingOpens);
@@ -5977,15 +7434,22 @@ public class MainActivity extends AppCompatActivity {
             return col;
         }
 
-        // Slim top bar.
+        // Bilah identitas bertint warna akun + jalan satu ketuk
+        // kembali ke HUB tanpa menutup sesi.
         LinearLayout bar = Ui.row(this);
-        bar.setBackgroundColor(pal.surface);
+        bar.setBackgroundColor((0x33 << 24) | (a.color & 0x00FFFFFF));
         bar.setPadding(Ui.dp(this, 6), Ui.dp(this, 6), Ui.dp(this, 6), Ui.dp(this, 6));
-        TextView back = Ui.text(this, "‹ Akun", 15, pal.accent, true);
-        back.setPadding(Ui.dp(this, 8), Ui.dp(this, 8), Ui.dp(this, 8), Ui.dp(this, 8));
-        back.setOnClickListener(v -> { screen = Screen.ACCOUNTS; render(); });
+        TextView back = Ui.text(this, "⌂ HUB", 14, pal.accent, true);
+        back.setPadding(Ui.dp(this, 8), Ui.dp(this, 10), Ui.dp(this, 8), Ui.dp(this, 10));
+        back.setOnClickListener(v -> {
+            screen = Screen.TEAM;
+            teamHubMode = true;
+            render();
+        });
         bar.addView(back);
-        bar.addView(Ui.avatar(this, a.name, a.color, 32));
+        View identityAvatar = ringAvatar(a, 30);
+        identityAvatar.setOnClickListener(v -> showAccountPicker());
+        bar.addView(identityAvatar);
         LinearLayout texts = Ui.column(this);
         texts.setPadding(Ui.dp(this, 10), 0, Ui.dp(this, 6), 0);
         texts.addView(Ui.text(this, a.name, 15, pal.text, true));
@@ -5993,6 +7457,9 @@ public class MainActivity extends AppCompatActivity {
         texts.addView(browserStatus);
         bar.addView(texts, Ui.weight());
 
+        MaterialButton ganti = ghostButton("Ganti");
+        ganti.setOnClickListener(v -> showAccountPicker());
+        bar.addView(ganti);
         boolean autoOn = anyAutomation(a);
         autoChip = Ui.text(this, autoOn ? "⚡ Auto ON" : "⚡ Auto OFF", 11,
                 autoOn ? pal.onAccent : pal.muted, true);
@@ -6018,9 +7485,66 @@ public class MainActivity extends AppCompatActivity {
 
         progressBar = new LinearProgressIndicator(this);
         progressBar.setMax(100);
+        progressBar.setIndicatorColor(a.color);
         progressBar.setVisibility(View.GONE);
         col.addView(progressBar, new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, Ui.dp(this, 3)));
+
+        // Pill URL profil terisolasi.
+        LinearLayout urlRow = Ui.row(this);
+        urlRow.setBackground(Ui.rounded(pal.surfaceAlt, pal.border,
+                20, this));
+        urlRow.setPadding(Ui.dp(this, 12), Ui.dp(this, 6),
+                Ui.dp(this, 12), Ui.dp(this, 6));
+        WebView currentWv = pool.get(a.id);
+        String urlText = currentWv != null && currentWv.getUrl() != null
+                ? currentWv.getUrl()
+                : !a.lastUrl.isEmpty() ? a.lastUrl : HOME_URL;
+        browserUrl = Ui.text(this, "🔒 " + urlText
+                + "  ·  profil terisolasi", 11, pal.muted, false);
+        browserUrl.setSingleLine(true);
+        browserUrl.setEllipsize(android.text.TextUtils.TruncateAt.END);
+        urlRow.addView(browserUrl, Ui.weight());
+        LinearLayout.LayoutParams urlLp = Ui.matchWrap();
+        urlLp.leftMargin = Ui.dp(this, 8);
+        urlLp.rightMargin = Ui.dp(this, 8);
+        urlLp.topMargin = Ui.dp(this, 6);
+        urlRow.setLayoutParams(urlLp);
+        col.addView(urlRow);
+
+        // Rel panel perpindahan akun: geser, ketuk langsung pindah.
+        RecyclerView rail = new RecyclerView(this);
+        rail.setLayoutManager(new LinearLayoutManager(this,
+                LinearLayoutManager.HORIZONTAL, false));
+        rail.setPadding(Ui.dp(this, 8), Ui.dp(this, 6),
+                Ui.dp(this, 8), Ui.dp(this, 6));
+        railAdapter = new HubPanelAdapter(HubPanelAdapter.MODE_RAIL);
+        rail.setAdapter(railAdapter);
+        railAdapter.submit(HubPolicy.visible(
+                hubPanels(), HubPolicy.Filter.ALL, ""));
+        int activePos = railAdapter.indexOf(a.id);
+        if (activePos >= 0) rail.scrollToPosition(activePos);
+        col.addView(rail, Ui.matchWrap());
+
+        // Banner needs-auth.
+        if ("logged_out".equals(a.authState)
+                || "needs_auth".equals(a.botState)) {
+            LinearLayout banner = Ui.row(this);
+            banner.setBackgroundColor((0x33 << 24)
+                    | (pal.danger & 0x00FFFFFF));
+            banner.setPadding(Ui.dp(this, 12), Ui.dp(this, 8),
+                    Ui.dp(this, 12), Ui.dp(this, 8));
+            banner.addView(Ui.text(this,
+                    "Sesi akun ini perlu login ulang.", 13,
+                    pal.text, true), Ui.weight());
+            MaterialButton relogin = primaryButton("Login ulang");
+            relogin.setOnClickListener(v -> {
+                WebView wv = pool.get(a.id);
+                if (wv != null) wv.loadUrl(HOME_URL);
+            });
+            banner.addView(relogin);
+            col.addView(banner);
+        }
 
         // Broadcast queue bar.
         broadcastBar = Ui.row(this);
@@ -6124,7 +7648,73 @@ public class MainActivity extends AppCompatActivity {
             }
         });
         try { wv.onResume(); } catch (Throwable ignored) { }
-        attach(col, wv, new LinearLayout.LayoutParams(
+        FrameLayout webWrap = new FrameLayout(this);
+        attach(webWrap, wv, new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.MATCH_PARENT));
+        // Toolbar pill mengambang: riwayat web hanya dari sini,
+        // tombol kembali sistem ke HUB (BackPolicy).
+        LinearLayout toolbar = Ui.row(this);
+        toolbar.setBackground(Ui.rounded(pal.surface, pal.border,
+                24, this));
+        toolbar.setElevation(Ui.dp(this, 8));
+        toolbar.setPadding(Ui.dp(this, 8), Ui.dp(this, 4),
+                Ui.dp(this, 8), Ui.dp(this, 4));
+        String[] tools = {"‹", "›", "⟳", "✎", "⬇", "⋮"};
+        for (String tool : tools) {
+            TextView tv = Ui.text(this, tool, 19, pal.text, true);
+            tv.setGravity(Gravity.CENTER);
+            tv.setPadding(Ui.dp(this, 12), Ui.dp(this, 8),
+                    Ui.dp(this, 12), Ui.dp(this, 8));
+            tv.setOnClickListener(v -> {
+                WebView live = pool.get(a.id);
+                switch (tool) {
+                    case "‹":
+                        if (live != null && live.canGoBack()) {
+                            live.goBack();
+                        } else {
+                            toast("Tidak ada riwayat mundur");
+                        }
+                        break;
+                    case "›":
+                        if (live != null && live.canGoForward()) {
+                            live.goForward();
+                        } else {
+                            toast("Tidak ada riwayat maju");
+                        }
+                        break;
+                    case "⟳":
+                        if (live != null) live.reload();
+                        break;
+                    case "✎":
+                        screen = Screen.PROMPTS;
+                        render();
+                        break;
+                    case "⬇":
+                        dialog("Unduhan")
+                                .setMessage("Unduhan tercatat: "
+                                        + store.counter("downloadCount")
+                                        + ". File tersimpan di folder "
+                                        + "Unduhan HP lewat pengelola "
+                                        + "unduhan Android.")
+                                .setPositiveButton("Mengerti", null)
+                                .show();
+                        break;
+                    default:
+                        showBrowserMenu(v, a);
+                        break;
+                }
+            });
+            toolbar.addView(tv);
+        }
+        FrameLayout.LayoutParams toolLp = new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT);
+        toolLp.gravity = Gravity.BOTTOM | Gravity.CENTER_HORIZONTAL;
+        toolLp.bottomMargin = Ui.dp(this, 14);
+        toolbar.setLayoutParams(toolLp);
+        attach(webWrap, toolbar);
+        col.addView(webWrap, new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f));
         return col;
     }
@@ -6257,7 +7847,16 @@ public class MainActivity extends AppCompatActivity {
         }
         configureWebView(wv, a);
         pool.put(a.id, wv);
-        wv.loadUrl(HOME_URL);
+        publishRuntimeState();
+        if (proxyRuleFor(a).equals(appliedProxy)
+                && pendingProxyRule == null) {
+            // Akun tidur dibuka ke chat terakhirnya, bukan home:
+            // kartu izin di chat spesifik tidak jadi NONE palsu.
+            wv.loadUrl(LinkPolicy.startUrl(a.lastUrl, HOME_URL));
+        } else {
+            // Ditunda sampai proxy akun ini terpasang (fail-closed).
+            pendingProxyLoadIds.add(a.id);
+        }
         return wv;
     }
 
@@ -6533,7 +8132,14 @@ public class MainActivity extends AppCompatActivity {
             }
             if (!inOverlay) {
                 Store.Account a = store.byId(accountId);
-                if (a != null) a.lastUrl = url;
+                if (a != null) {
+                    String validated = LinkPolicy.startUrl(url, "");
+                    if (!validated.isEmpty()
+                            && !validated.equals(a.lastUrl)) {
+                        a.lastUrl = validated;
+                        store.saveAccounts();
+                    }
+                }
                 if (accountId.equals(pendingFillAccountId)) {
                     final int token = pendingFillToken;
                     handler.postDelayed(() -> {
@@ -6542,6 +8148,11 @@ public class MainActivity extends AppCompatActivity {
                 }
                 if (accountId.equals(activeAccountId) && progressBar != null) {
                     progressBar.setVisibility(View.GONE);
+                }
+                if (accountId.equals(activeAccountId)
+                        && browserUrl != null && screen == Screen.BROWSER) {
+                    browserUrl.setText("🔒 " + url
+                            + "  ·  profil terisolasi");
                 }
             } else {
                 updateOverlayTitle(url);
@@ -6628,15 +8239,11 @@ public class MainActivity extends AppCompatActivity {
         if (params.isCaptureEnabled()) return params.createIntent();
         Intent intent = new Intent(Intent.ACTION_OPEN_DOCUMENT);
         intent.addCategory(Intent.CATEGORY_OPENABLE);
-        String[] accept = params.getAcceptTypes();
-        List<String> mimes = new ArrayList<>();
-        if (accept != null) {
-            for (String a : accept) {
-                if (a == null) continue;
-                String t = a.trim().toLowerCase(java.util.Locale.US);
-                if (t.contains("/")) mimes.add(t);
-            }
-        }
+        // Ekstensi accept (".pdf") dipetakan ke MIME, bukan dibuang;
+        // ekstensi tak dikenal -> tanpa batasan agar file yang
+        // diminta halaman tidak terblokir (audit v4.3.0).
+        List<String> mimes = FileChooserParser.acceptMimes(
+                params.getAcceptTypes());
         if (mimes.size() == 1) {
             intent.setType(mimes.get(0));
         } else {
@@ -6824,9 +8431,7 @@ public class MainActivity extends AppCompatActivity {
             entry.status = decision.startsWith("diizinkan")
                     ? "disetujui" : "ditolak";
             entry.ts = System.currentTimeMillis();
-            team.approvals.add(0, entry);
-            trimApprovals();
-            team.save();
+            team.addApproval(entry);
         } catch (Throwable ignored) { }
     }
 
@@ -7065,6 +8670,11 @@ public class MainActivity extends AppCompatActivity {
                                       String filename, String mimeType,
                                       String userAgent, boolean inOverlay,
                                       long contentLength) {
+        if (locked || crashScreenShown) {
+            toastLong("My Muses terkunci — unduhan ditolak. "
+                    + "Buka kunci lalu coba lagi.");
+            return;
+        }
         if (isDangerousDownload(filename)) {
             toastLong("Unduhan ditolak: jenis file " + filename
                     + " berbahaya");
@@ -7160,6 +8770,7 @@ public class MainActivity extends AppCompatActivity {
                         + "Buka halaman ini di browser untuk mengunduh.");
             }
         });
+        store.bumpCounter("downloadCount");
         toast("Menyiapkan unduhan…");
     }
 
@@ -7170,31 +8781,52 @@ public class MainActivity extends AppCompatActivity {
             toastLong("Unduhan ditolak: terlalu besar");
             return;
         }
-        new Thread(() -> {
-            try {
-                int comma = dataUrl.indexOf(',');
-                if (comma < 0) throw new IllegalArgumentException("bad data url");
-                String meta = dataUrl.substring(5, comma);
-                String mime = meta.contains(";")
-                        ? meta.substring(0, meta.indexOf(';')) : meta;
-                if (mime.isEmpty()) mime = "application/octet-stream";
-                byte[] bytes;
-                if (meta.toLowerCase(Locale.ROOT).contains("base64")) {
-                    bytes = Base64.getDecoder().decode(dataUrl.substring(comma + 1));
-                } else {
-                    bytes = Uri.decode(dataUrl.substring(comma + 1))
-                            .getBytes(StandardCharsets.UTF_8);
+        String cleanName = sanitizeFilename(filename);
+        if (isDangerousDownload(cleanName)) {
+            toastLong("Unduhan ditolak: jenis file " + cleanName
+                    + " berbahaya");
+            return;
+        }
+        // Audit LOW: decode ditunda sampai konfirmasi pengguna.
+        long estBytes = (long) dataUrl.length() * 3 / 4;
+        confirmDownload(cleanName, estBytes, "data:", () -> {
+            new Thread(() -> {
+                try {
+                    int comma = dataUrl.indexOf(',');
+                    if (comma < 0) {
+                        throw new IllegalArgumentException("bad data url");
+                    }
+                    String meta = dataUrl.substring(5, comma);
+                    String mime = meta.contains(";")
+                            ? meta.substring(0, meta.indexOf(';')) : meta;
+                    if (mime.isEmpty()) {
+                        mime = "application/octet-stream";
+                    }
+                    byte[] bytes;
+                    if (meta.toLowerCase(Locale.ROOT).contains("base64")) {
+                        bytes = Base64.getDecoder()
+                                .decode(dataUrl.substring(comma + 1));
+                    } else {
+                        bytes = Uri.decode(dataUrl.substring(comma + 1))
+                                .getBytes(StandardCharsets.UTF_8);
+                    }
+                    if (bytes.length == 0
+                            || bytes.length > MAX_DOWNLOAD_BYTES) {
+                        runOnUiThread(() -> toastLong(
+                                "Unduhan ditolak: ukuran tidak wajar"));
+                        return;
+                    }
+                    writeDownloadBytes(cleanName, mime, bytes);
+                } catch (Exception e) {
+                    runOnUiThread(() -> toastLong(
+                            "Unduhan data gagal disimpan"));
                 }
-                final String fMime = mime;
-                runOnUiThread(() -> saveBytesToDownloads(
-                        sanitizeFilename(filename), fMime, bytes, "data:"));
-            } catch (Exception e) {
-                runOnUiThread(() -> toastLong("Unduhan data gagal disimpan"));
-            }
-        }).start();
+            }).start();
+        });
     }
 
-    private static final int MAX_DOWNLOAD_BYTES = 25 * 1024 * 1024;
+    private static final int MAX_DOWNLOAD_BYTES =
+            BridgeGatePolicy.MAX_DOWNLOAD_BYTES;
 
     private boolean isDangerousDownload(String filename) {
         String lower = filename.toLowerCase(Locale.ROOT);
@@ -7204,6 +8836,30 @@ public class MainActivity extends AppCompatActivity {
                 ".dmg", ".pkg", ".deb", ".rpm", ".war", ".jnlp"};
         for (String ext : blocked) if (lower.endsWith(ext)) return true;
         return false;
+    }
+
+    /** Dialog konfirmasi unduhan; aksi tulis/decode hanya jalan
+     *  setelah pengguna menekan Simpan. */
+    private void confirmDownload(String filename, long sizeBytes,
+                                 String hostLabel, Runnable onConfirm) {
+        if (locked || crashScreenShown) {
+            // Dialog unduhan tidak boleh muncul di atas lock screen.
+            toastLong("My Muses terkunci — unduhan ditolak. "
+                    + "Buka kunci lalu coba lagi.");
+            return;
+        }
+        String saveMsg = filename + "\ndari " + hostLabel
+                + "\nUkuran: ±" + Ui.formatBytes(sizeBytes);
+        if (filename.toLowerCase(Locale.ROOT).endsWith(".apk")) {
+            saveMsg += "\n\nIni file aplikasi Android (APK). Simpan "
+                    + "hanya bila kamu percaya sumbernya; file tidak "
+                    + "akan dipasang otomatis.";
+        }
+        dialog("Simpan unduhan?")
+                .setMessage(saveMsg)
+                .setPositiveButton("Simpan", (d, w) -> onConfirm.run())
+                .setNegativeButton("Batal", null)
+                .show();
     }
 
     private void saveBytesToDownloads(String filename, String mime,
@@ -7219,22 +8875,8 @@ public class MainActivity extends AppCompatActivity {
                     + " berbahaya");
             return;
         }
-        // S4: blob/data downloads are confirmed with name + source
-        // before anything is written. APK gets an explicit warning
-        // and is never auto-installed.
-        String saveMsg = filename + "\ndari " + hostLabel
-                + "\nUkuran: " + Ui.formatBytes(bytes.length);
-        if (filename.toLowerCase(Locale.ROOT).endsWith(".apk")) {
-            saveMsg += "\n\nIni file aplikasi Android (APK). Simpan "
-                    + "hanya bila kamu percaya sumbernya; file tidak "
-                    + "akan dipasang otomatis.";
-        }
-        dialog("Simpan unduhan?")
-                .setMessage(saveMsg)
-                .setPositiveButton("Simpan", (d, w) -> writeDownloadBytes(
-                        filename, mime, bytes))
-                .setNegativeButton("Batal", null)
-                .show();
+        confirmDownload(filename, bytes.length, hostLabel,
+                () -> writeDownloadBytes(filename, mime, bytes));
     }
 
     private void writeDownloadBytes(String filename, String mime,
@@ -7248,12 +8890,24 @@ public class MainActivity extends AppCompatActivity {
                                 ? "application/octet-stream" : mime);
                 values.put(MediaStore.Downloads.RELATIVE_PATH,
                         Environment.DIRECTORY_DOWNLOADS);
+                // IS_PENDING: file setengah jadi tidak terlihat app
+                // lain sampai tulis selesai; gagal -> baris dihapus.
+                values.put(MediaStore.Downloads.IS_PENDING, 1);
                 Uri item = getContentResolver().insert(
                         MediaStore.Downloads.EXTERNAL_CONTENT_URI, values);
                 if (item == null) throw new IllegalStateException("mediastore null");
-                try (OutputStream out = getContentResolver().openOutputStream(item)) {
-                    if (out == null) throw new IllegalStateException("no stream");
-                    out.write(bytes);
+                try {
+                    try (OutputStream out = getContentResolver().openOutputStream(item)) {
+                        if (out == null) throw new IllegalStateException("no stream");
+                        out.write(bytes);
+                    }
+                    ContentValues done = new ContentValues();
+                    done.put(MediaStore.Downloads.IS_PENDING, 0);
+                    getContentResolver().update(item, done, null, null);
+                } catch (Exception writeError) {
+                    try { getContentResolver().delete(item, null, null); }
+                    catch (Exception ignored) { }
+                    throw writeError;
                 }
                 runOnUiThread(() -> toastLong("Tersimpan di Download/" + filename));
             } catch (Exception e) {
@@ -7314,7 +8968,12 @@ public class MainActivity extends AppCompatActivity {
         @JavascriptInterface
         public void postMessage(String presented, String json) {
             if (!token.equals(presented)) return;
-            if (json == null || json.length() > 40 * 1024 * 1024) return;
+            if (json == null) return;
+            // Audit v4.3.1: payload bridge dibatasi gerbang eksak.
+            // Hanya type top-level persis "blob_download" boleh
+            // besar; substring di data/label tidak membuka cap
+            // 64 KB (BridgeGatePolicy, dites JVM).
+            if (!BridgeGatePolicy.accepts(json)) return;
             try {
                 JSONObject root = new JSONObject(json);
                 String type = root.optString("type");
@@ -7423,9 +9082,7 @@ public class MainActivity extends AppCompatActivity {
                         + data.optString("label", "") + ").";
                 approval.accountId = accountId;
                 approval.ts = System.currentTimeMillis();
-                team.approvals.add(0, approval);
-                trimApprovals();
-                team.save();
+                team.addApproval(approval);
                 break;
             }
             case "blob_download": {
@@ -7438,20 +9095,33 @@ public class MainActivity extends AppCompatActivity {
                         data.optString("filename", "unduhan"));
                 String mime = data.optString("mime",
                         "application/octet-stream");
-                // Base64 decode of up to 25 MB off the UI thread.
-                new Thread(() -> {
-                    try {
-                        byte[] bytes = Base64.getDecoder().decode(b64);
-                        runOnUiThread(() -> {
-                            if (isFinishing() || isDestroyed()) return;
-                            saveBytesToDownloads(filename, mime, bytes,
-                                    "muse.ai");
-                        });
-                    } catch (Exception e) {
-                        runOnUiThread(() -> toastLong(
-                                "Unduhan gagal disimpan"));
-                    }
-                }).start();
+                if (isDangerousDownload(filename)) {
+                    toastLong("Unduhan ditolak: jenis file " + filename
+                            + " berbahaya");
+                    break;
+                }
+                // Audit LOW: decode blob ditunda sampai pengguna
+                // mengonfirmasi unduhan di dialog.
+                long estBytes = (long) b64.length() * 3 / 4;
+                confirmDownload(filename, estBytes, "muse.ai", () -> {
+                    new Thread(() -> {
+                        try {
+                            byte[] bytes =
+                                    Base64.getDecoder().decode(b64);
+                            if (bytes.length == 0
+                                    || bytes.length > MAX_DOWNLOAD_BYTES) {
+                                runOnUiThread(() -> toastLong(
+                                        "Unduhan ditolak: ukuran "
+                                                + "tidak wajar"));
+                                return;
+                            }
+                            writeDownloadBytes(filename, mime, bytes);
+                        } catch (Exception e) {
+                            runOnUiThread(() -> toastLong(
+                                    "Unduhan gagal disimpan"));
+                        }
+                    }).start();
+                });
                 break;
             }
             case "https_download": {
@@ -7518,20 +9188,27 @@ public class MainActivity extends AppCompatActivity {
 
     private void refreshStatusUi(Store.Account a) {
         if (a == null) return;
+        hubLastCheckedAt = System.currentTimeMillis();
+        if (!pendingOpenQueue.isEmpty()) {
+            handler.post(this::processPendingOpens);
+        }
+        publishRuntimeState();
         if (screen == Screen.BROWSER && a.id.equals(activeAccountId)
                 && browserStatus != null) {
             browserStatus.setText(statusText(a));
             browserStatus.setTextColor(statusColor(a));
+        }
+        if (screen == Screen.BROWSER && railAdapter != null) {
+            railAdapter.submit(HubPolicy.visible(
+                    hubPanels(), HubPolicy.Filter.ALL, ""));
         } else if (screen == Screen.ACCOUNTS && overlayRoot == null
                 && accountSearch.isEmpty()) {
             render();
         } else if (screen == Screen.TEAM && content != null) {
-            // Update the tower floor in place; a full re-render would
-            // clobber text being typed in the room composer.
-            View v = content.findViewWithTag("floorStatus:" + a.id);
-            if (v instanceof TextView) {
-                ((TextView) v).setText(towerStatus(a));
-                ((TextView) v).setTextColor(statusColor(a));
+            // DiffUtil: hanya panel yang berubah yang di-rebind,
+            // teks composer ruangan tidak ikut hilang.
+            if (teamHubMode && hubAdapter != null) {
+                hubAdapter.submit(hubVisiblePanels());
             }
             View stats = content.findViewWithTag("hubStats");
             if (stats instanceof TextView) {
@@ -7580,7 +9257,7 @@ public class MainActivity extends AppCompatActivity {
                 if (cm != null) {
                     cm.setPrimaryClip(ClipData.newPlainText("prompt", text));
                 }
-                toastLong("Kolom chat berisi drafmu, jadi prompt tidak "
+                toastLong("Gerbang pra-kirim: kolom chat berisi drafmu, jadi prompt tidak "
                         + "ditimpa. Prompt disalin ke clipboard.");
                 clearPendingFill();
             } else if (pendingFillRetries < 12) {
@@ -7697,6 +9374,7 @@ public class MainActivity extends AppCompatActivity {
         Intent intent = new Intent(this, MainActivity.class);
         intent.addFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP);
         intent.putExtra("openAccountId", a.id);
+        InternalIntentAuth.stamp(this, intent);
         PendingIntent pi = PendingIntent.getActivity(this, a.id.hashCode(), intent,
                 PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_IMMUTABLE);
         android.app.Notification notification = new android.app.Notification.Builder(

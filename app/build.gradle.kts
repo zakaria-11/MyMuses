@@ -2,6 +2,11 @@ plugins {
     id("com.android.application")
 }
 
+// SATU sumber versi: AppVersion.java (gate tests/check-version.py).
+val appVersionSrc = file("src/main/java/id/jek/museng/AppVersion.java").readText()
+val appVersionCode = Regex("CODE = (\\d+)").find(appVersionSrc)!!.groupValues[1].toInt()
+val appVersionName = Regex("NAME = \"([^\"]+)\"").find(appVersionSrc)!!.groupValues[1]
+
 android {
     namespace = "id.jek.museng"
     compileSdk = 35
@@ -10,8 +15,8 @@ android {
         applicationId = "id.jek.museng"
         minSdk = 29
         targetSdk = 35
-        versionCode = 421
-        versionName = "4.2.1"
+        versionCode = appVersionCode
+        versionName = appVersionName
     }
 
     buildTypes {

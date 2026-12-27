@@ -57,6 +57,7 @@ public final class TeamData {
         public String accountId = "";
         public String status = "menunggu"; // menunggu | disetujui | ditolak
         public long ts;
+        public int repeats = 1; // deduped re-reports of the same card
     }
 
     public static final class Stock {
@@ -85,6 +86,12 @@ public final class TeamData {
     public TeamData(Context ctx) {
         prefs = ctx.getSharedPreferences("museng_team", Context.MODE_PRIVATE);
         load();
+        // Migration: collapse duplicate approval rows stacked by older
+        // versions and drop expired pending entries. Only the approval
+        // list is touched; accounts/sessions/settings are untouched.
+        if (migrateApprovals(System.currentTimeMillis()) > 0) {
+            save();
+        }
         if (rooms.isEmpty()) {
             Room main = new Room();
             main.id = "main";
@@ -122,6 +129,79 @@ public final class TeamData {
         // Keep the local log bounded.
         while (messages.size() > 500) messages.remove(0);
         save();
+    }
+
+    private static ApprovalPolicy.Entry toEntry(Approval a) {
+        ApprovalPolicy.Entry e = new ApprovalPolicy.Entry(
+                a.id, a.title, a.detail, a.accountId, a.status, a.ts);
+        e.repeats = Math.max(1, a.repeats);
+        return e;
+    }
+
+    private static Approval fromEntry(ApprovalPolicy.Entry e) {
+        Approval a = new Approval();
+        a.id = e.id;
+        a.title = e.title;
+        a.detail = e.detail;
+        a.accountId = e.accountId;
+        a.status = e.status;
+        a.ts = e.ts;
+        a.repeats = Math.max(1, e.repeats);
+        return a;
+    }
+
+    private List<ApprovalPolicy.Entry> approvalEntries() {
+        List<ApprovalPolicy.Entry> out = new ArrayList<>();
+        for (Approval a : approvals) out.add(toEntry(a));
+        return out;
+    }
+
+    private void replaceApprovals(List<ApprovalPolicy.Entry> entries) {
+        approvals.clear();
+        for (ApprovalPolicy.Entry e : entries) approvals.add(fromEntry(e));
+        while (approvals.size() > 200) {
+            approvals.remove(approvals.size() - 1);
+        }
+    }
+
+    /**
+     * Single entry point for new approval rows: same account + status +
+     * title refreshes the existing row (timestamp + repeat count)
+     * instead of stacking duplicates. Expired rows are purged first.
+     * Saves immediately.
+     */
+    public void addApproval(Approval approval) {
+        List<ApprovalPolicy.Entry> entries = approvalEntries();
+        ApprovalPolicy.purgeExpired(entries, System.currentTimeMillis());
+        ApprovalPolicy.addOrUpdate(entries, toEntry(approval));
+        replaceApprovals(entries);
+        save();
+    }
+
+    /** Dedupe + expiry cleanup over stored rows. Returns rows removed. */
+    public int migrateApprovals(long now) {
+        List<ApprovalPolicy.Entry> entries = approvalEntries();
+        int removed = ApprovalPolicy.migrate(entries, now);
+        if (removed > 0) replaceApprovals(entries);
+        return removed;
+    }
+
+    /** Removes one approval row by id. Returns true when removed. */
+    public boolean removeApproval(String id) {
+        boolean removed = approvals.removeIf(a -> a.id != null
+                && a.id.equals(id));
+        if (removed) save();
+        return removed;
+    }
+
+    /** Clears every approval row (nothing else). Returns rows removed. */
+    public int clearApprovals() {
+        int n = approvals.size();
+        if (n > 0) {
+            approvals.clear();
+            save();
+        }
+        return n;
     }
 
     private void load() {
@@ -213,6 +293,7 @@ public final class TeamData {
                     a.status = ("disetujui".equals(st) || "ditolak".equals(st))
                             ? st : "menunggu";
                     a.ts = o.optLong("ts", 0);
+                    a.repeats = Math.max(1, o.optInt("repeats", 1));
                     approvals.add(a);
                 } catch (Exception ignored) { }
             }
@@ -327,6 +408,9 @@ public final class TeamData {
         rooms.clear(); messages.clear(); polls.clear();
         approvals.clear(); stock.clear(); skills.clear();
         load();
+        if (migrateApprovals(System.currentTimeMillis()) > 0) {
+            save();
+        }
         if (rooms.isEmpty()) {
             Room main = new Room();
             main.id = "main";
@@ -375,6 +459,7 @@ public final class TeamData {
                 JSONObject o = new JSONObject();
                 o.put("id", a.id); o.put("title", a.title); o.put("detail", a.detail);
                 o.put("accountId", a.accountId); o.put("status", a.status); o.put("ts", a.ts);
+                o.put("repeats", Math.max(1, a.repeats));
                 apprArr.put(o);
             }
             JSONArray stockArr = new JSONArray();
