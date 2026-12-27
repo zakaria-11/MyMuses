@@ -69,6 +69,7 @@ if [ "$APK_ONLY" -eq 0 ]; then
   python3 tests/check-dialog.py
   python3 tests/check-view-tree.py
   python3 tests/check-version.py
+  python3 tests/test_manifest_policy.py
   python3 tests/check-regressions.py > "$OUT/regressions.log" 2>&1 || {
     cat "$OUT/regressions.log"; echo "FAIL check-regressions.py"; exit 1; }
   tail -n 1 "$OUT/regressions.log"
@@ -88,9 +89,37 @@ if [ -n "$APK" ]; then
     exit 1
   fi
   EXPECTED=$(tr -d ' \n\r' < tests/expected-cert.txt)
-  ACTUAL=$("$APKSIGNER" verify --print-certs "$APK" \
-    | sed -n 's/.*certificate SHA-256 digest: //p' | head -n 1 \
-    | tr -d ' :\n\r' | tr 'A-F' 'a-f')
+  SIGN_LOG=$(mktemp)
+  "$APKSIGNER" verify --verbose --print-certs "$APK" > "$SIGN_LOG" 2>&1 || {
+    cat "$SIGN_LOG"; echo "FAIL apksigner verify"; exit 1; }
+  # Tepat 1 signer, skema v2/v3 benar (P0 v4.3.3).
+  SIGNERS=$(sed -n 's/^Number of signers: //p' "$SIGN_LOG" | head -n 1)
+  if [ "$SIGNERS" != "1" ]; then
+    cat "$SIGN_LOG"
+    echo "FAIL jumlah signer $SIGNERS, harus tepat 1"
+    exit 1
+  fi
+  if ! grep -Eq 'Verified using v[23] scheme.*: true' "$SIGN_LOG"; then
+    cat "$SIGN_LOG"
+    echo "FAIL skema tanda tangan v2/v3 tidak terverifikasi"
+    exit 1
+  fi
+  echo "OK tepat 1 signer, skema v2/v3 terverifikasi"
+  # Zipalign terverifikasi.
+  ZIPALIGN="$BT/zipalign"
+  if [ ! -x "$ZIPALIGN" ] && [ -n "$ANDROID_HOME" ]; then
+    ZIPALIGN=$(ls "$ANDROID_HOME"/build-tools/*/zipalign 2>/dev/null | sort | tail -n 1)
+  fi
+  if [ -z "$ZIPALIGN" ] || [ ! -x "$ZIPALIGN" ]; then
+    echo "FAIL zipalign tidak ditemukan"
+    exit 1
+  fi
+  "$ZIPALIGN" -c 4 "$APK" || {
+    echo "FAIL zipalign -c 4"; exit 1; }
+  echo "OK zipalign terverifikasi"
+  ACTUAL=$(sed -n 's/.*certificate SHA-256 digest: //p' "$SIGN_LOG" \
+    | head -n 1 | tr -d ' :\n\r' | tr 'A-F' 'a-f')
+  rm -f "$SIGN_LOG"
   if [ "$ACTUAL" != "$EXPECTED" ]; then
     echo "FAIL fingerprint sertifikat beda dari yang terpasang"
     echo "  harap: $EXPECTED"

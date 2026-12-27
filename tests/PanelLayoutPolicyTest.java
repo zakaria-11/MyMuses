@@ -80,6 +80,31 @@ public class PanelLayoutPolicyTest {
         check("target IME berubah diterapkan sekali",
                 PanelLayoutPolicy.imeTargetChanged(0, 900)
                         && PanelLayoutPolicy.imeTargetChanged(900, 0));
+        // v4.3.3: dedupe insets semua sisi, lebar density float,
+        // chrome Web sembunyi saat keyboard, lantai WebView.
+        long sig = PanelLayoutPolicy.insetsSignature(80, 0, 0, 120, 0);
+        check("insets sama tidak berubah",
+                !PanelLayoutPolicy.insetsChanged(sig, 80, 0, 0, 120, 0));
+        check("cutout kiri berubah terdeteksi",
+                PanelLayoutPolicy.insetsChanged(sig, 80, 40, 0, 120, 0));
+        check("cutout kanan berubah terdeteksi",
+                PanelLayoutPolicy.insetsChanged(sig, 80, 0, 40, 120, 0));
+        check("bars atas berubah terdeteksi",
+                PanelLayoutPolicy.insetsChanged(sig, 100, 0, 0, 120, 0));
+        check("lebar panel density 2.625 benar",
+                PanelLayoutPolicy.panelWidthDp(840, 2.625f) == 320);
+        check("lebar panel density 1.5 benar",
+                PanelLayoutPolicy.panelWidthDp(480, 1.5f) == 320);
+        check("lebar panel density rusak aman",
+                PanelLayoutPolicy.panelWidthDp(320, 0f) == 320);
+        check("chrome Web sembunyi saat keyboard",
+                !PanelLayoutPolicy.webChromeVisible(900)
+                        && PanelLayoutPolicy.webChromeVisible(0));
+        check("lantai WebView positif",
+                PanelLayoutPolicy.MIN_WEB_HEIGHT_DP >= 120);
+        check("bubble clamp cadangan nav",
+                PanelLayoutPolicy.clampY(2300, 192, 2400, 288, 0)
+                        == 2400 - 288 - 192);
         System.out.println("PANEL_LAYOUT_TESTS_OK " + passed + "/" + passed);
     }
 }

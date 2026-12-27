@@ -206,6 +206,28 @@ final class HubPolicy {
         return out;
     }
 
+    /** Strip status "Siap" jujur dashboard Akun (v4.3.3):
+     *  menggantikan grid metrik + label "sehat" yang bisa
+     *  bohong. Siap hanya akun termuat + terbukti login tanpa
+     *  izin menunggu/perlu login; akun tidur/belum dicek tidak
+     *  pernah dihitung siap. Sesi = tab termuat nyata. */
+    static final class Strip {
+        int ready, attention, pending, sessions, total;
+    }
+
+    static Strip strip(List<Panel> panels) {
+        Strip s = new Strip();
+        if (panels == null) return s;
+        s.total = panels.size();
+        for (Panel p : panels) {
+            if (p.loaded) s.sessions++;
+            if (p.pendingApproval) s.pending++;
+            if (p.pendingApproval || p.needsLogin) s.attention++;
+            if (p.online() && !p.pendingApproval) s.ready++;
+        }
+        return s;
+    }
+
     static String capacityLabel(int total) {
         return Math.max(0, total) + "/" + CAPACITY_INDICATOR;
     }

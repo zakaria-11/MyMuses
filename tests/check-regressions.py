@@ -149,11 +149,56 @@ def main():
           and "confirmGuardOffAll" in main_java)
     check("IME target akhir anti-flicker WebView/panel",
           "effectiveIme" in main_java and "effectiveIme" in floating
-          and "imeTargetChanged" in main_java)
+          and "insetsChanged" in main_java)
     check("composer Tim dipin di luar scroll + IME root",
           "teamComposerBar(room)" in main_java
           and "rootBottomPadding" in main_java
           and "bottomNavVisible" in main_java)
+
+    # --- Celah v4.3.2 -> v4.3.3 ---
+    check("WebView minHeight + chrome sembunyi keyboard",
+          "MIN_WEB_HEIGHT_DP" in main_java
+          and "webChromeVisible" in main_java
+          and "browserRail" in main_java
+          and "browserUrlRow" in main_java)
+    check("dedupe insets semua sisi bars",
+          "insetsSignature" in main_java
+          and "insetsChanged" in main_java
+          and "lastBarsBottomPx" not in main_java)
+    check("rotasi clamp bubble+panel",
+          "onConfigurationChanged" in floating
+          and "clampBubble()" in floating
+          and "relayoutPanel()" in floating)
+    check("bubble cadangan bottom nav",
+          "panelNavReserve(), 0" in floating)
+    check("lebar panel density float",
+          "panelWidthDp" in floating
+          and "densityDpi / 160" not in floating)
+    check("guardConfirmAt nol saat panel tutup",
+          "guardConfirmAt = 0;" in floating.split(
+              "private void closePanel()")[1][:400])
+    check("label guard in-place tanpa rebuild panel",
+          "refreshQuickButton" in floating
+          and "togglePanel" not in floating.split(
+              "private View automationQuick()")[1].split(
+              "private String autoLabel()")[0])
+    check("strip Siap jujur tanpa grid sehat",
+          "HubPolicy.strip" in main_java
+          and "Semua akun sehat" not in main_java
+          and "Grid 6 metrik" not in main_java)
+    check("draf+fokus composer Tim selamat render",
+          "teamDraft" in main_java
+          and "teamComposerFocused" in main_java
+          and "fullScroll" in main_java)
+    build_manual = read("build-manual.sh")
+    check("keystore hilang gagal keras",
+          "ALLOW_NEW_KEYSTORE" in build_manual
+          and "keystore" in build_manual
+          and "exit 1" in build_manual)
+    run_all = read("tests/run-all.sh")
+    check("gate signer tunggal + zipalign + fixture manifest",
+          "jumlah signer" in run_all and "zipalign" in run_all
+          and "test_manifest_policy.py" in run_all)
 
     failed = [n for n, ok in CHECKS if not ok]
     for name, ok in CHECKS:

@@ -52,6 +52,16 @@ def main():
             if re.search(pat, text):
                 failures.append(f"{fn}: literal versi runtime {pat}")
 
+    # Versi monoton: tidak mundur dari rilis sebelumnya.
+    sys.path.insert(0, os.path.join(ROOT, "tests"))
+    from manifest_policy import check_version_monotonic
+    floor = read("tests/version-floor.txt").split()
+    if len(floor) == 2:
+        failures.extend(check_version_monotonic(
+            code, name, floor[0], floor[1]))
+    else:
+        failures.append("tests/version-floor.txt rusak")
+
     if failures:
         for f in failures:
             print("FAIL versi:", f)

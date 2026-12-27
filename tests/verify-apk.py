@@ -30,6 +30,10 @@ import sys
 import zipfile
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+sys.path.insert(0, os.path.join(ROOT, "tests"))
+from manifest_policy import (check_manifest,
+                             check_version_monotonic,
+                             parse_xmltree)
 def _find_aapt2():
     env = os.environ.get("AAPT2")
     if env:
@@ -184,6 +188,24 @@ def main():
         notes.append("package %s versionCode %s versionName %s"
                      % m.groups())
 
+    # Versi monoton terhadap rilis sebelumnya (floor).
+    floor_path = os.path.join(ROOT, "tests/version-floor.txt")
+    if os.path.isfile(floor_path):
+        floor = open(floor_path, encoding="utf-8").read().split()
+        if len(floor) == 2:
+            for f in check_version_monotonic(
+                    want_code, want_name, floor[0], floor[1]):
+                fail("versi: " + f)
+    # Kebijakan manifest hierarki: exported/intent-filter/FGS.
+    xmltree = run([AAPT2, "dump", "xmltree", apk, "--file",
+                   "AndroidManifest.xml"])
+    if xmltree.returncode != 0:
+        fail("aapt2 dump xmltree gagal: "
+             + xmltree.stderr.strip()[:200])
+    else:
+        for f in check_manifest(parse_xmltree(xmltree.stdout)):
+            fail("manifest: " + f)
+        notes.append("kebijakan manifest hierarki OK")
     # Komponen + initializer dari manifest biner.
     elements = manifest_elements(apk)
     pkg = "id.jek.museng"

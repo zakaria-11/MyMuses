@@ -90,6 +90,46 @@ public final class PanelLayoutPolicy {
         return prevEffectiveIme != nextEffectiveIme;
     }
 
+    /** Tanda tangan dedupe insets: SEMUA sisi bars (top/left/
+     *  right/bottom) + IME target. Dedupe lama hanya membandingkan
+     *  IME + bars.bottom sehingga perubahan cutout/rotasi yang
+     *  mengubah sisi lain tertelan dan padding basi (v4.3.3). */
+    public static long insetsSignature(int top, int left, int right,
+                                       int bottom, int ime) {
+        long sig = 1469598103934665603L;
+        int[] vals = {top, left, right, bottom, ime};
+        for (int v : vals) {
+            sig ^= (v & 0xffffffffL);
+            sig *= 1099511628211L;
+        }
+        return sig;
+    }
+
+    public static boolean insetsChanged(long prevSignature,
+                                        int top, int left, int right,
+                                        int bottom, int ime) {
+        return prevSignature != insetsSignature(
+                top, left, right, bottom, ime);
+    }
+
+    /** Lebar panel px -> dp dengan density float + round. Cara
+     *  lama densityDpi/160 (pembagian integer) salah di density
+     *  non-kelipatan 160, mis. 420dpi -> 2 bukan 2,625 (v4.3.3). */
+    public static int panelWidthDp(int widthPx, float density) {
+        if (density <= 0f) return Math.max(0, widthPx);
+        return Math.max(0, Math.round(widthPx / density));
+    }
+
+    /** Chrome Web (rel panel + pill URL) disembunyikan saat
+     *  keyboard terbuka agar ruang chat cukup di layar kecil;
+     *  bilah identitas tetap terlihat. */
+    public static boolean webChromeVisible(int imePx) {
+        return imePx <= 0;
+    }
+
+    /** Lantai tinggi WebView (dp): tidak pernah nol/negatif. */
+    public static final int MIN_WEB_HEIGHT_DP = 160;
+
     /** Mematikan guard sensitif wajib konfirmasi; menyalakan
      *  kembali tidak. Kunci otomasi lain tidak dikonfirmasi. */
     public static boolean guardNeedsConfirm(String key, boolean turnOn) {

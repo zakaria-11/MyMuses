@@ -174,7 +174,16 @@ public class MainActivity extends AppCompatActivity {
     private NavigationBarView bottomNav;
     private boolean navSyncing;
     private int imeBottomPx;
-    private int lastBarsBottomPx = -1;
+    private long lastInsetsSignature = Long.MIN_VALUE;
+    // Chrome Web yang disembunyikan saat keyboard terbuka
+    // (rel panel + pill URL) agar WebView tidak nol (v4.3.3).
+    private View browserRail;
+    private View browserUrlRow;
+    // Draf composer Tim selamat dari render ulang (v4.3.3).
+    private String teamDraft = "";
+    private String teamDraftRoomId;
+    private boolean teamComposerFocused;
+    private NestedScrollView teamScroll;
     private FrameLayout overlayRoot;
     private FrameLayout lockRoot;
     // Render tidak boleh reentrant: render() di tengah renderInternal()
@@ -1134,7 +1143,8 @@ public class MainActivity extends AppCompatActivity {
         // PIN lock); its ephemeral profile is deleted too (H8).
         cleanupOverlayImmediate();
         parkWarmTabs();
-        if (screen != Screen.BROWSER) {
+        if (screen != Screen.BROWSER
+                && !(screen == Screen.TEAM && teamComposerFocused)) {
             try {
                 android.view.inputmethod.InputMethodManager imm =
                         (android.view.inputmethod.InputMethodManager)
@@ -1290,12 +1300,24 @@ public class MainActivity extends AppCompatActivity {
                     insets.isVisible(WindowInsetsCompat.Type.ime()),
                     insets.getInsetsIgnoringVisibility(
                             WindowInsetsCompat.Type.ime()).bottom);
-            if (!PanelLayoutPolicy.imeTargetChanged(imeBottomPx, effIme)
-                    && bars.bottom == lastBarsBottomPx) {
+            if (!PanelLayoutPolicy.insetsChanged(lastInsetsSignature,
+                    bars.top, bars.left, bars.right, bars.bottom,
+                    effIme)) {
                 return insets;
             }
             imeBottomPx = effIme;
-            lastBarsBottomPx = bars.bottom;
+            lastInsetsSignature = PanelLayoutPolicy.insetsSignature(
+                    bars.top, bars.left, bars.right, bars.bottom,
+                    effIme);
+            boolean chrome = PanelLayoutPolicy.webChromeVisible(effIme);
+            if (browserRail != null) {
+                browserRail.setVisibility(
+                        chrome ? View.VISIBLE : View.GONE);
+            }
+            if (browserUrlRow != null) {
+                browserUrlRow.setVisibility(
+                        chrome ? View.VISIBLE : View.GONE);
+            }
             androidx.core.graphics.Insets ime =
                     androidx.core.graphics.Insets.of(0, 0, 0, effIme);
             // Keyboard terbuka: padding bawah = IME saja dan bottom
@@ -1658,41 +1680,11 @@ public class MainActivity extends AppCompatActivity {
         return pal.muted;
     }
 
-    private View metricCell(String label, String value, float fraction) {
-        LinearLayout cell = Ui.column(this);
-        cell.setBackground(Ui.rounded(pal.surface, pal.border, 16, this));
-        cell.setPadding(Ui.dp(this, 12), Ui.dp(this, 10),
-                Ui.dp(this, 12), Ui.dp(this, 10));
-        TextView lab = Ui.text(this, label.toUpperCase(Locale.ROOT),
-                10, pal.muted, true);
-        cell.addView(lab);
-        cell.addView(Ui.text(this, value, 20, pal.text, true));
-        if (fraction >= 0) {
-            LinearLayout barBg = Ui.row(this);
-            barBg.setBackground(Ui.rounded(pal.surfaceAlt, 0, 6, this));
-            int pct = Math.max(0, Math.min(100,
-                    Math.round(fraction * 100)));
-            View fill = new View(this);
-            fill.setBackground(Ui.rounded(pal.accent, 0, 6, this));
-            barBg.addView(fill, new LinearLayout.LayoutParams(
-                    0, Ui.dp(this, 6), Math.max(0, pct)));
-            View rest = new View(this);
-            barBg.addView(rest, new LinearLayout.LayoutParams(
-                    0, Ui.dp(this, 6), Math.max(0, 100 - pct)));
-            LinearLayout.LayoutParams blp = Ui.matchWrap();
-            blp.topMargin = Ui.dp(this, 6);
-            barBg.setLayoutParams(blp);
-            cell.addView(barBg);
-        }
-        return cell;
-    }
-
     private View renderAccounts() {
         LinearLayout col = Ui.column(this);
         List<HubPolicy.Panel> panels = hubPanels();
         HubPolicy.Counts counts = HubPolicy.counts(panels);
-        int attention = counts.pending + counts.needsLogin;
-        int sehat = Math.max(0, counts.total - attention);
+        
 
         // Header dashboard + avatar akun aktif.
         LinearLayout header = Ui.row(this);
@@ -1755,82 +1747,45 @@ public class MainActivity extends AppCompatActivity {
             col.addView(search);
         }
 
-        // Kartu vonis perhatian (sinyal nyata, nol tidak disembunyikan).
-        CardLayout verdict = card();
-        verdict.addView(Ui.text(this, attention == 0
-                        ? "Semua akun sehat"
-                        : attention + " akun perlu perhatian",
-                18, attention == 0 ? pal.ok
-                        : counts.needsLogin > 0 ? pal.danger : pal.warn,
-                true));
-        LinearLayout chips = Ui.row(this);
-        chips.setPadding(0, Ui.dp(this, 8), 0, 0);
-        chips.addView(smallChip("Sehat " + sehat,
-                sehat == 0 ? pal.muted : pal.ok, pal.surfaceAlt));
-        chips.addView(smallChip("Perhatian " + counts.pending,
-                counts.pending == 0 ? pal.muted : pal.warn,
+        // Strip status "Siap" jujur (v4.3.3): satu strip padat
+        // dari sinyal nyata, menggantikan grid metrik + label
+        // "sehat" yang bisa bohong. Siap hanya termuat+login.
+        HubPolicy.Strip strip = HubPolicy.strip(panels);
+        LinearLayout stripRow = Ui.row(this);
+        stripRow.setBackground(Ui.rounded(pal.surface, pal.border,
+                16, this));
+        stripRow.setPadding(Ui.dp(this, 12), Ui.dp(this, 10),
+                Ui.dp(this, 12), Ui.dp(this, 10));
+        stripRow.addView(smallChip("Siap " + strip.ready,
+                strip.ready == 0 ? pal.muted : pal.ok,
                 pal.surfaceAlt));
-        chips.addView(smallChip("Kritis " + counts.needsLogin,
-                counts.needsLogin == 0 ? pal.muted : pal.danger,
+        stripRow.addView(smallChip(
+                "Perlu perhatian " + strip.attention,
+                strip.attention == 0 ? pal.muted : pal.warn,
                 pal.surfaceAlt));
-        verdict.addView(chips);
+        stripRow.addView(smallChip(
+                "Izin menunggu " + strip.pending,
+                strip.pending == 0 ? pal.muted : pal.warn,
+                pal.surfaceAlt));
+        stripRow.addView(smallChip("Sesi " + strip.sessions
+                        + "/" + effectiveMaxWarm(),
+                pal.muted, pal.surfaceAlt));
+        if (strip.attention > 0) {
+            stripRow.setOnClickListener(v -> {
+                accountFilter = "Perhatian";
+                render();
+            });
+        }
+        col.addView(stripRow);
         TextView cap = Ui.text(this, hubLastCheckedAt > 0
                         ? "Terakhir dicek " + Ui.relativeTime(hubLastCheckedAt)
                         : "Belum ada sinyal sesi masuk",
                 11, pal.muted, false);
-        cap.setPadding(0, Ui.dp(this, 8), 0, 0);
-        verdict.addView(cap);
-        if (attention > 0) {
-            MaterialButton fix = primaryButton("Perbaiki penyaring");
-            LinearLayout.LayoutParams flp = Ui.matchWrap();
-            flp.topMargin = Ui.dp(this, 10);
-            fix.setLayoutParams(flp);
-            fix.setOnClickListener(v -> {
-                accountFilter = "Perhatian";
-                render();
-            });
-            verdict.addView(fix);
-        }
-        col.addView(verdict);
-
-        // Grid 6 metrik jujur, 2 kolom.
-        int automationAccounts = 0;
-        int proxyAccounts = 0;
-        for (Store.Account acc : store.accounts) {
-            if (anyAutomation(acc)) automationAccounts++;
-            if (acc.proxyEnabled) proxyAccounts++;
-        }
-        int total = Math.max(1, counts.total);
-        String[][] metrics = {
-                {"Akun aktif", counts.online + "/" + counts.total, "-1"},
-                {"Sesi hangat", pool.size() + "/" + effectiveMaxWarm(),
-                        String.valueOf((float) pool.size()
-                                / Math.max(1, effectiveMaxWarm()))},
-                {"Otomasi aktif", automationAccounts + "/" + counts.total,
-                        String.valueOf((float) automationAccounts / total)},
-                {"Perlu login", String.valueOf(counts.needsLogin), "-1"},
-                {"Unduhan", String.valueOf(store.counter("downloadCount")),
-                        "-1"},
-                {"Proxy", proxyAccounts + " akun"
-                        + (store.globalProxyEnabled() ? " + global" : ""),
-                        "-1"},
-        };
-        for (int i = 0; i < metrics.length; i += 2) {
-            LinearLayout row = Ui.row(this);
-            for (int j = i; j < Math.min(i + 2, metrics.length); j++) {
-                View cell = metricCell(metrics[j][0], metrics[j][1],
-                        Float.parseFloat(metrics[j][2]));
-                LinearLayout.LayoutParams lp = Ui.weight();
-                lp.bottomMargin = Ui.dp(this, 8);
-                if (j > i) lp.leftMargin = Ui.dp(this, 8);
-                cell.setLayoutParams(lp);
-                row.addView(cell);
-            }
-            col.addView(row);
-        }
+        cap.setPadding(0, Ui.dp(this, 6), 0, Ui.dp(this, 10));
+        col.addView(cap);
 
         // Chip filter dashboard.
-        String[] filters = {"Semua", "Sehat", "Perhatian", "Otomasi",
+        String[] filters = {"Semua", "Siap", "Perhatian", "Otomasi",
                 "Proxy", "Ter-pin"};
         LinearLayout chipRow = Ui.row(this);
         for (String f : filters) {
@@ -1867,6 +1822,7 @@ public class MainActivity extends AppCompatActivity {
             if (a == null) continue;
             boolean keep;
             switch (accountFilter) {
+                case "Siap":
                 case "Sehat":
                     keep = p.status() != HubPolicy.Status.PENDING
                             && p.status() != HubPolicy.Status.NEEDS_LOGIN;
@@ -4567,6 +4523,7 @@ public class MainActivity extends AppCompatActivity {
         // terlihat menempel di atas keyboard (bug v4.3.1).
         LinearLayout page = Ui.column(this);
         NestedScrollView sv = scrollPage(col);
+        teamScroll = sv;
         page.addView(sv, new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f));
         if (room != null) page.addView(teamComposerBar(room));
@@ -6163,11 +6120,45 @@ public class MainActivity extends AppCompatActivity {
         bar.setBackgroundColor(opaque(pal.surface));
         bar.setPadding(Ui.dp(this, 16), Ui.dp(this, 10),
                 Ui.dp(this, 16), Ui.dp(this, 10));
+        // Draf + fokus selamat dari render ulang (v4.3.3):
+        // teks dipulihkan untuk ruangan yang sama, watcher
+        // menyimpan tiap ketikan, fokus dipulihkan sesudahnya.
+        String draft = room.id.equals(teamDraftRoomId)
+                ? teamDraft : "";
         TextInputEditText composer = input(
                 "Tulis pesan… sebut @NamaAkun untuk target tertentu",
-                "", true);
+                draft, true);
         composer.setMinLines(1);
         composer.setMaxLines(4);
+        composer.addTextChangedListener(
+                new android.text.TextWatcher() {
+            public void beforeTextChanged(CharSequence s, int a,
+                                          int b, int c) { }
+            public void onTextChanged(CharSequence s, int a,
+                                      int b, int c) { }
+            public void afterTextChanged(android.text.Editable s) {
+                teamDraft = s.toString();
+                teamDraftRoomId = room.id;
+            }
+        });
+        composer.setOnFocusChangeListener((v, hasFocus) -> {
+            teamComposerFocused = hasFocus;
+            if (hasFocus && teamScroll != null) {
+                // Daftar chat scroll ke pesan terakhir, composer
+                // tetap terlihat di atas keyboard.
+                teamScroll.post(() -> teamScroll.fullScroll(
+                        View.FOCUS_DOWN));
+            }
+        });
+        if (teamComposerFocused && room.id.equals(teamDraftRoomId)) {
+            composer.post(() -> {
+                composer.requestFocus();
+                composer.setSelection(composer.getText().length());
+                if (teamScroll != null) {
+                    teamScroll.fullScroll(View.FOCUS_DOWN);
+                }
+            });
+        }
         LinearLayout.LayoutParams clp = Ui.matchWrap();
         clp.bottomMargin = Ui.dp(this, 8);
         composer.setLayoutParams(clp);
@@ -6185,6 +6176,7 @@ public class MainActivity extends AppCompatActivity {
             String text = composer.getText().toString().trim();
             if (text.isEmpty()) { toast("Tulis pesan dulu"); return; }
             team.addMessage(room.id, "Saya", text);
+            teamDraft = "";
             render();
         });
         btns.addView(saveOnly);
@@ -6218,6 +6210,7 @@ public class MainActivity extends AppCompatActivity {
             return;
         }
         team.addMessage(room.id, "Saya", text);
+        teamDraft = "";
         broadcastQueue.clear();
         broadcastQueue.addAll(keptIds);
         broadcastPrompt = "[Ruang " + room.name + "] " + text;
@@ -7678,6 +7671,9 @@ public class MainActivity extends AppCompatActivity {
         urlLp.rightMargin = Ui.dp(this, 8);
         urlLp.topMargin = Ui.dp(this, 6);
         urlRow.setLayoutParams(urlLp);
+        browserUrlRow = urlRow;
+        urlRow.setVisibility(PanelLayoutPolicy.webChromeVisible(
+                imeBottomPx) ? View.VISIBLE : View.GONE);
         col.addView(urlRow);
 
         // Rel panel perpindahan akun: geser, ketuk langsung pindah.
@@ -7692,6 +7688,9 @@ public class MainActivity extends AppCompatActivity {
                 hubPanels(), HubPolicy.Filter.ALL, ""));
         int activePos = railAdapter.indexOf(a.id);
         if (activePos >= 0) rail.scrollToPosition(activePos);
+        browserRail = rail;
+        rail.setVisibility(PanelLayoutPolicy.webChromeVisible(
+                imeBottomPx) ? View.VISIBLE : View.GONE);
         col.addView(rail, Ui.matchWrap());
 
         // Banner needs-auth.
@@ -7816,7 +7815,18 @@ public class MainActivity extends AppCompatActivity {
             }
         });
         try { wv.onResume(); } catch (Throwable ignored) { }
+        // Lantai tinggi WebView dari policy contentHeight: layar
+        // kecil + keyboard tidak pernah membuat WebView nol.
+        int screenH = getResources().getDisplayMetrics().heightPixels;
+        int floorPx = Ui.dp(this, PanelLayoutPolicy.MIN_WEB_HEIGHT_DP);
+        // contentHeight berlantai floorPx: minHeight WebView
+        // tidak pernah nol/negatif walau keyboard menelan layar.
+        wv.setMinimumHeight(Math.min(floorPx,
+                PanelLayoutPolicy.contentHeight(screenH, 0,
+                        imeBottomPx, 0, false, floorPx)));
         FrameLayout webWrap = new FrameLayout(this);
+        webWrap.setMinimumHeight(
+                Ui.dp(this, PanelLayoutPolicy.MIN_WEB_HEIGHT_DP));
         attach(webWrap, wv, new FrameLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT,
                 ViewGroup.LayoutParams.MATCH_PARENT));

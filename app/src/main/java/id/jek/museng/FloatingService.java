@@ -51,6 +51,10 @@ public class FloatingService extends Service {
     // Konfirmasi dua ketuk mematikan guard dari panel overlay
     // (dialog activity tidak bisa tampil dari service).
     private long guardConfirmAt;
+    // Tombol otomasi ringkas panel untuk update label in-place
+    // tanpa rebuild panel (draf prompt cepat selamat, v4.3.3).
+    private final java.util.Map<String, MaterialButton>
+            quickButtons = new java.util.HashMap<>();
     // Tinggi keyboard terakhir dari insets panel; panel di-clamp
     // di atasnya dan di atas bottom nav (bug HP v4.3.1).
     private int panelImeBottom;
@@ -75,6 +79,9 @@ public class FloatingService extends Service {
     };
 
     private void closePanel() {
+        // Konfirmasi dua ketuk guard tidak bocor ke panel
+        // berikutnya (v4.3.3).
+        guardConfirmAt = 0;
         handler.removeCallbacks(pinWatch);
         // Referensi hanya dilepas bila window benar-benar terlepas;
         // bila removeView gagal, panel lama tetap tercatat supaya
@@ -168,10 +175,39 @@ public class FloatingService extends Service {
 
     private void clampBubble() {
         int size = Ui.dp(this, 64);
-        bubbleParams.x = Math.max(0,
-                Math.min(bubbleParams.x, screenWidth() - size));
-        bubbleParams.y = Math.max(0,
-                Math.min(bubbleParams.y, screenHeight() - size));
+        bubbleParams.x = PanelLayoutPolicy.clampX(
+                bubbleParams.x, size, screenWidth());
+        // Cadangan bottom nav sama seperti panel: bubble tidak
+        // menutupi nav (v4.3.3).
+        bubbleParams.y = PanelLayoutPolicy.clampY(
+                bubbleParams.y, size, screenHeight(),
+                panelNavReserve(), 0);
+    }
+
+    /** Rotasi/perubahan ukuran layar: clamp ulang bubble dan
+     *  panel ke layar baru, posisi tidak keluar/tertutup. */
+    @Override
+    public void onConfigurationChanged(
+            android.content.res.Configuration newConfig) {
+        super.onConfigurationChanged(newConfig);
+        try {
+            if (bubble != null && bubbleParams != null && wm != null) {
+                clampBubble();
+                wm.updateViewLayout(bubble, bubbleParams);
+                if (store != null) {
+                    store.setBubblePos(bubbleParams.x, bubbleParams.y);
+                }
+            }
+            if (panel != null && panelParams != null) {
+                relayoutPanel();
+                if (store != null) {
+                    store.setPanelPos(panelParams.x, panelParams.y);
+                }
+            }
+        } catch (Throwable t) {
+            CrashLog.record(this,
+                    "FloatingService.onConfigurationChanged", t);
+        }
     }
 
     /** Cadangan bawah panel: bottom nav aplikasi (~80dp) + margin,
@@ -197,9 +233,8 @@ public class FloatingService extends Service {
         int h = panel.getHeight() > 0
                 ? Math.min(panel.getHeight(), panelMaxHeightPx)
                 : panelMaxHeightPx;
-        clampPanel(panelParams.width / Math.max(1,
-                getResources().getDisplayMetrics().densityDpi / 160),
-                h);
+        clampPanel(PanelLayoutPolicy.panelWidthDp(panelParams.width,
+                getResources().getDisplayMetrics().density), h);
         try { wm.updateViewLayout(panel, panelParams); }
         catch (Throwable ignored) { }
         panel.requestLayout();
@@ -730,8 +765,7 @@ public class FloatingService extends Service {
                 Toast.makeText(this,
                         "Akun terpilih untuk prompt cepat: " + a.name,
                         Toast.LENGTH_SHORT).show();
-                togglePanel();
-                togglePanel();
+                // Tanpa rebuild panel: draf prompt cepat selamat.
                 return true;
             });
             LinearLayout.LayoutParams lp = Ui.matchWrap();
@@ -923,7 +957,26 @@ public class FloatingService extends Service {
                 Toast.LENGTH_LONG).show();
     }
 
+    /** Label+warna satu tombol otomasi ringkas, in-place. */
+    private void refreshQuickButton(String key, String label) {
+        MaterialButton b = quickButtons.get(key);
+        if (b == null) return;
+        String state = quickState(key);
+        boolean guardWarn = "guard".equals(key)
+                && PanelLayoutPolicy.guardWarning(state);
+        boolean guardArmed = "guard".equals(key)
+                && PanelLayoutPolicy.twoTapValid(guardConfirmAt,
+                        System.currentTimeMillis(), 6000);
+        b.setText(guardArmed
+                ? "⚠ Ketuk lagi: matikan guard"
+                : (guardWarn ? "⚠ " : "") + label + ": " + state);
+        b.setTextColor(guardWarn || guardArmed ? pal.warn : pal.text);
+        b.setStrokeColor(ColorStateList.valueOf(
+                guardWarn || guardArmed ? pal.warn : pal.border));
+    }
+
     private View automationQuick() {
+        quickButtons.clear();
         LinearLayout col = Ui.column(this);
         TextView title = Ui.text(this, "Otomasi ringkas — semua akun",
                 13, pal.text, true);
@@ -942,20 +995,10 @@ public class FloatingService extends Service {
             row.setPadding(0, Ui.dp(this, 6), 0, 0);
             for (int j = i; j < Math.min(i + 2, rows.length); j++) {
                 final String key = rows[j][0];
-                String state = quickState(key);
-                boolean guardWarn = "guard".equals(key)
-                        && PanelLayoutPolicy.guardWarning(state);
-                boolean guardArmed = "guard".equals(key)
-                        && PanelLayoutPolicy.twoTapValid(guardConfirmAt,
-                                System.currentTimeMillis(), 6000);
-                MaterialButton b = smallButton(guardArmed
-                        ? "⚠ Ketuk lagi: matikan guard"
-                        : (guardWarn ? "⚠ " : "")
-                                + rows[j][1] + ": " + state);
-                if (guardWarn || guardArmed) {
-                    b.setTextColor(pal.warn);
-                    b.setStrokeColor(ColorStateList.valueOf(pal.warn));
-                }
+                final String label = rows[j][1];
+                MaterialButton b = smallButton(label);
+                quickButtons.put(key, b);
+                refreshQuickButton(key, label);
                 b.setOnClickListener(v -> {
                     if (!guardPanelAction()) return;
                     boolean turnOn = !"ON".equals(quickState(key));
@@ -971,14 +1014,14 @@ public class FloatingService extends Service {
                                         + "verifikasi tanpa dilewati. "
                                         + "Ketuk lagi untuk mematikan.",
                                 Toast.LENGTH_LONG).show();
-                        togglePanel();
-                        togglePanel();
+                        // In-place: panel tidak dibangun ulang,
+                        // draf prompt cepat tidak hilang.
+                        refreshQuickButton(key, label);
                         return;
                     }
                     guardConfirmAt = 0;
                     toggleAll(key);
-                    togglePanel();
-                    togglePanel();
+                    refreshQuickButton(key, label);
                 });
                 if (j > i) {
                     LinearLayout.LayoutParams lp = Ui.weight();

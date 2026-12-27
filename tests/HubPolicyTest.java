@@ -191,6 +191,24 @@ public class HubPolicyTest {
         check("panel tertutup: ketuk diabaikan",
                 b.tapAccount("a7", false) == null);
 
+        // Strip Siap jujur (v4.3.3): tidur/belum dicek bukan siap.
+        java.util.List<HubPolicy.Panel> stripPanels =
+                new java.util.ArrayList<>();
+        stripPanels.add(panel("s1", "S1", 5, true, true, false, false, false, 0, false));
+        stripPanels.add(panel("s2", "S2", 4, true, true, false, false, true, 0, false));
+        stripPanels.add(panel("s3", "S3", 3, false, false, true, false, false, 0, false));
+        stripPanels.add(panel("s4", "S4", 2, false, true, false, false, false, 0, false));
+        stripPanels.add(panel("s5", "S5", 1, true, false, false, false, false, 0, false));
+        HubPolicy.Strip strip = HubPolicy.strip(stripPanels);
+        check("strip siap hanya termuat+login tanpa izin",
+                strip.ready == 1);
+        check("strip perhatian izin+login", strip.attention == 2);
+        check("strip izin menunggu", strip.pending == 1);
+        check("strip sesi termuat", strip.sessions == 3);
+        check("strip total", strip.total == 5);
+        check("strip kosong aman",
+                HubPolicy.strip(null).ready == 0);
+
         // Kecepatan kasar 100 akun: filter+urut jauh di bawah 50ms.
         long t0 = System.nanoTime();
         for (int i = 0; i < 200; i++) {

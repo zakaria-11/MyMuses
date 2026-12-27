@@ -104,9 +104,21 @@ with zipfile.ZipFile('build-manual/unsigned.apk', 'a', zipfile.ZIP_DEFLATED) as 
                 z.writestr(name, jar.read(name))
 PY
 $BT/zipalign -f 4 build-manual/unsigned.apk build-manual/aligned.apk
-[ -f build-manual/debug.keystore ] || keytool -genkeypair -keystore build-manual/debug.keystore \
-  -storepass android -keypass android -alias androiddebugkey -keyalg RSA -keysize 2048 \
-  -validity 10000 -dname 'CN=Android Debug,O=Android,C=US'
+# Keystore hilang = build GAGAL KERAS (P0 v4.3.3): kunci baru
+# diam-diam membuat APK tidak bisa dipasang menimpa. Pembuatan
+# kunci pertama hanya eksplisit ALLOW_NEW_KEYSTORE=1.
+if [ ! -f build-manual/debug.keystore ]; then
+  if [ "${ALLOW_NEW_KEYSTORE:-0}" != "1" ]; then
+    echo "FAIL keystore build-manual/debug.keystore hilang."
+    echo "Pulihkan keystore yang sama, atau ALLOW_NEW_KEYSTORE=1"
+    echo "hanya untuk kunci pertama yang disengaja."
+    exit 1
+  fi
+  keytool -genkeypair -keystore build-manual/debug.keystore \
+    -storepass android -keypass android -alias androiddebugkey \
+    -keyalg RSA -keysize 2048 -validity 10000 \
+    -dname 'CN=Android Debug,O=Android,C=US'
+fi
 mkdir -p "$HOME/workspace/your_files"
 APK="$HOME/workspace/your_files/MyMuses-v$VERSION_NAME.apk"
 $BT/apksigner sign --ks build-manual/debug.keystore --ks-pass pass:android \

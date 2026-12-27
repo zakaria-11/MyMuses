@@ -1,4 +1,4 @@
-# My Muses v4.3.2
+# My Muses v4.3.3
 
 Manajer multi-akun Muse untuk Android. Tiap akun punya tab WebView dengan
 sesi login terisolasi, jadi pindah akun tidak perlu login ulang.
