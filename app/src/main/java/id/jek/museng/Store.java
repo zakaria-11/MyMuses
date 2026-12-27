@@ -1,0 +1,629 @@
+package id.jek.museng;
+
+import android.content.Context;
+import android.content.SharedPreferences;
+
+import org.json.JSONArray;
+import org.json.JSONObject;
+
+import java.nio.charset.StandardCharsets;
+import java.security.MessageDigest;
+import java.security.spec.KeySpec;
+
+import javax.crypto.SecretKeyFactory;
+import javax.crypto.spec.PBEKeySpec;
+import java.security.SecureRandom;
+import java.util.ArrayList;
+import java.util.List;
+import java.util.UUID;
+
+/** Local persistence: account list, quick prompts, settings.
+ *  Login sessions themselves live in each WebView profile, never here. */
+public final class Store {
+
+    public static final class Account {
+        public String id;
+        public String name;
+        public String note = "";
+        public int color;
+        public boolean pinned;
+        public boolean desktopUa;
+        // Per-account automation (each session decides for itself).
+        public boolean autoApprove;
+        public String autoApproveMode = "once";   // once | always
+        public String autoChoiceMode = "off";     // off | safe | aggressive
+        public boolean autoContinue;
+        public boolean autoRetry;
+        public boolean guardSensitive = true;
+        public boolean keepAwake;
+        // Manual proxy for this account (applied while it is the active tab).
+        public boolean proxyEnabled;
+        public String proxyScheme = "http"; // http | socks5
+        public String proxyHost = "";
+        public int proxyPort = 0;
+        public long createdAt;
+        public long lastActiveAt;
+        // Runtime-only status (not persisted as truth, just a hint).
+        public String authState = "unknown"; // authenticated | logged_out | unknown
+        public String botState = "idle";     // idle | working | needs_auth
+        public String lastUrl = "";
+
+        public String profileName() { return "acct_" + id; }
+
+        JSONObject toJson() throws Exception {
+            JSONObject o = new JSONObject();
+            o.put("id", id);
+            o.put("name", name);
+            o.put("note", note);
+            o.put("color", color);
+            o.put("pinned", pinned);
+            o.put("desktopUa", desktopUa);
+            o.put("autoApprove", autoApprove);
+            o.put("autoApproveMode", autoApproveMode);
+            o.put("autoChoiceMode", autoChoiceMode);
+            o.put("autoContinue", autoContinue);
+            o.put("autoRetry", autoRetry);
+            o.put("guardSensitive", guardSensitive);
+            o.put("keepAwake", keepAwake);
+            o.put("proxyEnabled", proxyEnabled);
+            o.put("proxyScheme", proxyScheme);
+            o.put("proxyHost", proxyHost);
+            o.put("proxyPort", proxyPort);
+            o.put("createdAt", createdAt);
+            o.put("lastActiveAt", lastActiveAt);
+            o.put("authState", authState);
+            return o;
+        }
+
+        static Account fromJson(JSONObject o) {
+            Account a = new Account();
+            a.id = o.optString("id", UUID.randomUUID().toString().replace("-", ""));
+            a.name = o.optString("name", "Akun");
+            a.note = o.optString("note", "");
+            a.color = o.optInt("color", 0xFF0F766E);
+            a.pinned = o.optBoolean("pinned", false);
+            a.desktopUa = o.optBoolean("desktopUa", false);
+            a.autoApprove = o.optBoolean("autoApprove", false);
+            a.autoApproveMode = o.optString("autoApproveMode", "once");
+            a.autoChoiceMode = o.optString("autoChoiceMode", "off");
+            a.autoContinue = o.optBoolean("autoContinue", false);
+            a.autoRetry = o.optBoolean("autoRetry", false);
+            a.guardSensitive = o.optBoolean("guardSensitive", true);
+            a.keepAwake = o.optBoolean("keepAwake", false);
+            a.proxyEnabled = o.optBoolean("proxyEnabled", false);
+            a.proxyScheme = o.optString("proxyScheme", "http");
+            a.proxyHost = o.optString("proxyHost", "");
+            a.proxyPort = o.optInt("proxyPort", 0);
+            a.createdAt = o.optLong("createdAt", System.currentTimeMillis());
+            a.lastActiveAt = o.optLong("lastActiveAt", 0);
+            a.authState = o.optString("authState", "unknown");
+            return a;
+        }
+    }
+
+    public static final class Prompt {
+        public String id;
+        public String title;
+        public String body;
+
+        JSONObject toJson() throws Exception {
+            JSONObject o = new JSONObject();
+            o.put("id", id); o.put("title", title); o.put("body", body);
+            return o;
+        }
+
+        static Prompt fromJson(JSONObject o) {
+            Prompt p = new Prompt();
+            p.id = o.optString("id", UUID.randomUUID().toString());
+            p.title = o.optString("title", "Prompt");
+            p.body = o.optString("body", "");
+            return p;
+        }
+    }
+
+    private final SharedPreferences prefs;
+    public final List<Account> accounts = new ArrayList<>();
+    public final List<Prompt> prompts = new ArrayList<>();
+
+    public Store(Context ctx) {
+        prefs = ctx.getSharedPreferences("museng", Context.MODE_PRIVATE);
+        load();
+    }
+
+    private void load() {
+        accounts.clear();
+        prompts.clear();
+        try {
+            JSONArray arr = new JSONArray(prefs.getString("accounts", "[]"));
+            for (int i = 0; i < arr.length(); i++) {
+                JSONObject o = arr.getJSONObject(i);
+                Account a = Account.fromJson(o);
+                if (!o.has("autoApprove")) {
+                    a.autoApprove = prefs.getBoolean("autoApprove", false);
+                    a.autoApproveMode = prefs.getString("autoApproveMode", "once");
+                    a.guardSensitive = prefs.getBoolean("guardSensitive", true);
+                }
+                accounts.add(a);
+            }
+        } catch (Exception ignored) { }
+        try {
+            JSONArray arr = new JSONArray(prefs.getString("prompts", "[]"));
+            for (int i = 0; i < arr.length(); i++) prompts.add(Prompt.fromJson(arr.getJSONObject(i)));
+        } catch (Exception ignored) { }
+        if (prompts.isEmpty() && !prefs.getBoolean("promptsSeeded", false)) {
+            seedPrompts();
+            prefs.edit().putBoolean("promptsSeeded", true).apply();
+            savePrompts();
+        }
+    }
+
+    private void seedPrompts() {
+        addSeed("Lanjut langkah berikut",
+                "Lanjutkan langsung dari progres terakhir. Kerjakan langkah berikutnya sampai selesai, lalu laporkan hasilnya singkat.");
+        addSeed("Rangkum poin utama",
+                "Rangkum isi di atas menjadi 3-5 poin inti dan langkah berikutnya.");
+        addSeed("Review kode",
+                "Review solusi atau kode berikut sebagai engineer senior. Sebutkan risiko prioritas tinggi dan perbaikan paling minimal:");
+        addSeed("Rapikan tulisan",
+                "Tulis ulang teks di bawah agar lebih jelas, natural, dan ringkas:");
+    }
+
+    private void addSeed(String title, String body) {
+        Prompt p = new Prompt();
+        p.id = UUID.randomUUID().toString();
+        p.title = title;
+        p.body = body;
+        prompts.add(p);
+    }
+
+    public void saveAccounts() {
+        try {
+            JSONArray arr = new JSONArray();
+            for (Account a : accounts) arr.put(a.toJson());
+            prefs.edit().putString("accounts", arr.toString()).apply();
+        } catch (Exception ignored) { }
+    }
+
+    public void savePrompts() {
+        try {
+            JSONArray arr = new JSONArray();
+            for (Prompt p : prompts) arr.put(p.toJson());
+            prefs.edit().putString("prompts", arr.toString()).apply();
+        } catch (Exception ignored) { }
+    }
+
+    public Account byId(String id) {
+        if (id == null) return null;
+        for (Account a : accounts) if (a.id.equals(id)) return a;
+        return null;
+    }
+
+    public Account addAccount(String name, String note, int color) {
+        Account a = new Account();
+        a.id = UUID.randomUUID().toString().replace("-", "");
+        a.name = name;
+        a.note = note == null ? "" : note;
+        a.color = color;
+        a.autoApprove = autoApprove();
+        a.autoApproveMode = autoApproveMode();
+        a.autoChoiceMode = defaultAutoChoiceMode();
+        a.autoContinue = defaultAutoContinue();
+        a.autoRetry = defaultAutoRetry();
+        a.guardSensitive = guardSensitive();
+        a.createdAt = System.currentTimeMillis();
+        accounts.add(a);
+        saveAccounts();
+        return a;
+    }
+
+    // ---- Settings ----
+    public boolean autoApprove() { return prefs.getBoolean("autoApprove", false); }
+    public void setAutoApprove(boolean v) { prefs.edit().putBoolean("autoApprove", v).apply(); }
+
+    /** "once" (default, safest) or "always". */
+    public String autoApproveMode() { return prefs.getString("autoApproveMode", "once"); }
+    public void setAutoApproveMode(String v) { prefs.edit().putString("autoApproveMode", v).apply(); }
+
+    public boolean guardSensitive() { return prefs.getBoolean("guardSensitive", true); }
+    public void setGuardSensitive(boolean v) { prefs.edit().putBoolean("guardSensitive", v).apply(); }
+
+    public int autoApproveCount() { return prefs.getInt("autoApproveCount", 0); }
+    public int bumpAutoApproveCount() { return bumpCounter("autoApproveCount"); }
+
+    public int counter(String key) { return prefs.getInt(key, 0); }
+    public int bumpCounter(String key) {
+        int n = counter(key) + 1;
+        prefs.edit().putInt(key, n).apply();
+        return n;
+    }
+    public void resetCounters() {
+        prefs.edit().putInt("autoApproveCount", 0)
+                .putInt("autoChoiceCount", 0)
+                .putInt("autoContinueCount", 0)
+                .putInt("autoRetryCount", 0).apply();
+    }
+
+    // Defaults applied to newly added accounts (existing accounts keep theirs).
+    public String defaultAutoChoiceMode() {
+        return prefs.getString("defaultAutoChoiceMode", "off");
+    }
+    public void setDefaultAutoChoiceMode(String v) {
+        prefs.edit().putString("defaultAutoChoiceMode", v).apply();
+    }
+    public boolean defaultAutoContinue() { return prefs.getBoolean("defaultAutoContinue", false); }
+    public void setDefaultAutoContinue(boolean v) {
+        prefs.edit().putBoolean("defaultAutoContinue", v).apply();
+    }
+    public boolean defaultAutoRetry() { return prefs.getBoolean("defaultAutoRetry", false); }
+    public void setDefaultAutoRetry(boolean v) {
+        prefs.edit().putBoolean("defaultAutoRetry", v).apply();
+    }
+
+    /** Copy the current defaults onto every existing account. */
+    public void applyDefaultsToAllAccounts() {
+        for (Account a : accounts) {
+            a.autoApprove = autoApprove();
+            a.autoApproveMode = autoApproveMode();
+            a.autoChoiceMode = defaultAutoChoiceMode();
+            a.autoContinue = defaultAutoContinue();
+            a.autoRetry = defaultAutoRetry();
+            a.guardSensitive = guardSensitive();
+        }
+        saveAccounts();
+    }
+
+    /** External links: "browser" (default) or "inside" (overlay tab). */
+    public String externalLinkMode() { return prefs.getString("externalLinkMode", "browser"); }
+    public void setExternalLinkMode(String v) { prefs.edit().putString("externalLinkMode", v).apply(); }
+
+    public int maxWarmTabs() { return prefs.getInt("maxWarmTabs", 3); }
+    public void setMaxWarmTabs(int v) { prefs.edit().putInt("maxWarmTabs", v).apply(); }
+
+    public boolean notifyDone() { return prefs.getBoolean("notifyDone", true); }
+    public void setNotifyDone(boolean v) { prefs.edit().putBoolean("notifyDone", v).apply(); }
+
+    /** "system" | "dark" | "light" */
+    public String themeMode() { return prefs.getString("themeMode", "system"); }
+    public void setThemeMode(String v) { prefs.edit().putString("themeMode", v).apply(); }
+
+    public boolean secureScreen() { return prefs.getBoolean("secureScreen", false); }
+    public void setSecureScreen(boolean v) { prefs.edit().putBoolean("secureScreen", v).apply(); }
+
+    public String lastAccountId() { return prefs.getString("lastAccountId", null); }
+    public void setLastAccountId(String id) { prefs.edit().putString("lastAccountId", id).apply(); }
+
+    // ---- PIN unlock validity shared with the floating bubble (M2) ----
+    // MainActivity refreshes this; the bubble panel honours the same
+    // lock instead of bypassing the PIN.
+    public void setPinUnlockValidUntil(long untilMs) {
+        prefs.edit().putLong("pinUnlockValidUntil", untilMs).apply();
+    }
+    public boolean pinCurrentlyLocked() {
+        if (!hasPin()) return false;
+        return System.currentTimeMillis() > prefs.getLong("pinUnlockValidUntil", 0);
+    }
+
+    // ---- Fallback-mode live cookie owner (H5) ----
+    public String liveCookieOwnerId() {
+        return prefs.getString("liveCookieOwnerId", null);
+    }
+    public void setLiveCookieOwnerId(String id) {
+        if (id == null) prefs.edit().remove("liveCookieOwnerId").apply();
+        else prefs.edit().putString("liveCookieOwnerId", id).apply();
+    }
+
+    // ---- Theme & wallpaper ----
+    public int themePreset() {
+        if (prefs.contains("themePreset")) return prefs.getInt("themePreset", 0);
+        return "light".equals(themeMode()) ? 4 : 0;
+    }
+    public void setThemePreset(int v) { prefs.edit().putInt("themePreset", v).apply(); }
+
+    /** UI opacity over the wallpaper, 40-100 (%). */
+    public int wallpaperAlpha() { return prefs.getInt("wallpaperAlpha", 92); }
+    public void setWallpaperAlpha(int v) { prefs.edit().putInt("wallpaperAlpha", v).apply(); }
+
+    public boolean wallpaperBlur() { return prefs.getBoolean("wallpaperBlur", true); }
+    public void setWallpaperBlur(boolean v) { prefs.edit().putBoolean("wallpaperBlur", v).apply(); }
+
+    // ---- Global proxy (all accounts, unless an account overrides) ----
+    public boolean globalProxyEnabled() { return prefs.getBoolean("globalProxyEnabled", false); }
+    public String globalProxyScheme() { return prefs.getString("globalProxyScheme", "http"); }
+    public String globalProxyHost() { return prefs.getString("globalProxyHost", ""); }
+    public int globalProxyPort() { return prefs.getInt("globalProxyPort", 0); }
+    public void setGlobalProxy(boolean enabled, String scheme, String host, int port) {
+        prefs.edit().putBoolean("globalProxyEnabled", enabled)
+                .putString("globalProxyScheme", scheme)
+                .putString("globalProxyHost", host)
+                .putInt("globalProxyPort", port).apply();
+    }
+
+    // ---- Runtime status shared with the floating bubble ----
+    public void setRuntimeStatus(String accountId, String botState) {
+        prefs.edit().putString("runtime_" + accountId, botState).apply();
+    }
+    public String runtimeStatus(String accountId) {
+        return prefs.getString("runtime_" + accountId, "idle");
+    }
+
+    // ---- Open statistics (per account, per day) ----
+    public void recordOpen(String accountId) {
+        String day = new java.text.SimpleDateFormat("yyyyMMdd", java.util.Locale.US)
+                .format(new java.util.Date());
+        String key = "opens_" + accountId + "_" + day;
+        prefs.edit().putInt(key, prefs.getInt(key, 0) + 1)
+                .putInt("opens_total_" + accountId,
+                        prefs.getInt("opens_total_" + accountId, 0) + 1)
+                .apply();
+    }
+    public int totalOpens(String accountId) {
+        return prefs.getInt("opens_total_" + accountId, 0);
+    }
+    public int opensLast7Days(String accountId) {
+        int total = 0;
+        java.util.Calendar cal = java.util.Calendar.getInstance();
+        java.text.SimpleDateFormat fmt =
+                new java.text.SimpleDateFormat("yyyyMMdd", java.util.Locale.US);
+        for (int i = 0; i < 7; i++) {
+            total += prefs.getInt("opens_" + accountId + "_" + fmt.format(cal.getTime()), 0);
+            cal.add(java.util.Calendar.DAY_OF_YEAR, -1);
+        }
+        return total;
+    }
+
+    public boolean keepAlive() { return prefs.getBoolean("keepAlive", false); }
+    public void setKeepAlive(boolean v) { prefs.edit().putBoolean("keepAlive", v).apply(); }
+
+    // ---- PIN lock (PBKDF2-HMAC-SHA256, persistent backoff; M7) ----
+    private static final int PIN_KDF_ITERATIONS = 210_000;
+
+    public boolean hasPin() { return prefs.contains("pinHash"); }
+
+    public void setPin(String pin) {
+        if (pin == null || pin.isEmpty()) {
+            prefs.edit().remove("pinHash").remove("pinSalt")
+                    .remove("pinKdf").remove("pinFailCount")
+                    .remove("pinLockUntil").apply();
+            return;
+        }
+        byte[] salt = new byte[16];
+        new SecureRandom().nextBytes(salt);
+        prefs.edit()
+                .putString("pinSalt", bytesToHex(salt))
+                .putString("pinHash", hashPinPbkdf2(pin, salt))
+                .putInt("pinKdf", 2)
+                .remove("pinFailCount").remove("pinLockUntil")
+                .apply();
+    }
+
+    /** Milliseconds until PIN entry is allowed again (0 = allowed). */
+    public long pinLockRemainingMs() {
+        long until = prefs.getLong("pinLockUntil", 0);
+        return Math.max(0, until - System.currentTimeMillis());
+    }
+
+    public boolean checkPin(String pin) {
+        if (pinLockRemainingMs() > 0) return false;
+        String saltHex = prefs.getString("pinSalt", "");
+        String expected = prefs.getString("pinHash", "");
+        if (expected.isEmpty()) return false; // fail closed (was fail-open)
+        byte[] salt;
+        try {
+            salt = hexToBytes(saltHex);
+        } catch (Exception e) {
+            return false;
+        }
+        boolean legacy = prefs.getInt("pinKdf", 1) < 2;
+        String actual = legacy ? hashPinLegacy(pin, salt)
+                : hashPinPbkdf2(pin, salt);
+        boolean ok = MessageDigest.isEqual(
+                expected.getBytes(StandardCharsets.UTF_8),
+                actual.getBytes(StandardCharsets.UTF_8));
+        if (ok) {
+            prefs.edit().remove("pinFailCount").remove("pinLockUntil").apply();
+            if (legacy) setPin(pin); // upgrade KDF transparently
+            return true;
+        }
+        int fails = prefs.getInt("pinFailCount", 0) + 1;
+        SharedPreferences.Editor ed = prefs.edit().putInt("pinFailCount", fails);
+        if (fails >= 5) {
+            // 30s, 60s, 120s, ... capped at 15 minutes. Persisted, so
+            // restarting the app does not reset the wait.
+            long lockMs = Math.min(15L * 60_000,
+                    30_000L << Math.min(5, fails - 5));
+            ed.putLong("pinLockUntil", System.currentTimeMillis() + lockMs);
+        }
+        ed.apply();
+        return false;
+    }
+
+    private static String hashPinPbkdf2(String pin, byte[] salt) {
+        try {
+            KeySpec spec = new PBEKeySpec(pin.toCharArray(), salt,
+                    PIN_KDF_ITERATIONS, 256);
+            SecretKeyFactory f =
+                    SecretKeyFactory.getInstance("PBKDF2WithHmacSHA256");
+            return bytesToHex(f.generateSecret(spec).getEncoded());
+        } catch (Exception e) {
+            return "";
+        }
+    }
+
+    private static String hashPinLegacy(String pin, byte[] salt) {
+        try {
+            MessageDigest md = MessageDigest.getInstance("SHA-256");
+            md.update(salt);
+            byte[] digest = md.digest(pin.getBytes(StandardCharsets.UTF_8));
+            for (int i = 0; i < 20000; i++) digest = md.digest(digest);
+            return bytesToHex(digest);
+        } catch (Exception e) {
+            return "";
+        }
+    }
+
+    private static String bytesToHex(byte[] bytes) {
+        StringBuilder sb = new StringBuilder(bytes.length * 2);
+        for (byte b : bytes) sb.append(String.format("%02x", b));
+        return sb.toString();
+    }
+
+    private static byte[] hexToBytes(String hex) {
+        if (hex == null || hex.length() % 2 != 0) return new byte[0];
+        byte[] out = new byte[hex.length() / 2];
+        for (int i = 0; i < out.length; i++) {
+            out[i] = (byte) Integer.parseInt(hex.substring(i * 2, i * 2 + 2), 16);
+        }
+        return out;
+    }
+
+    // ---- Backup (accounts, prompts, automation, proxy, theme, team;
+    //      never cookies/sessions: per-profile WebView cookies cannot be
+    //      read out, and a session file would be a master key) ----
+    public String exportBackupJson() throws Exception {
+        return exportBackupJson(null);
+    }
+
+    public String exportBackupJson(String teamJson) throws Exception {
+        JSONObject root = new JSONObject();
+        root.put("app", "my-muses");
+        root.put("version", 3);
+        root.put("exportedAt", System.currentTimeMillis());
+        JSONArray acc = new JSONArray();
+        for (Account a : accounts) {
+            JSONObject o = new JSONObject();
+            o.put("name", a.name);
+            o.put("note", a.note);
+            o.put("color", a.color);
+            o.put("pinned", a.pinned);
+            o.put("desktopUa", a.desktopUa);
+            o.put("autoApprove", a.autoApprove);
+            o.put("autoApproveMode", a.autoApproveMode);
+            o.put("autoChoiceMode", a.autoChoiceMode);
+            o.put("autoContinue", a.autoContinue);
+            o.put("autoRetry", a.autoRetry);
+            o.put("guardSensitive", a.guardSensitive);
+            o.put("keepAwake", a.keepAwake);
+            o.put("proxyEnabled", a.proxyEnabled);
+            o.put("proxyScheme", a.proxyScheme);
+            o.put("proxyHost", a.proxyHost);
+            o.put("proxyPort", a.proxyPort);
+            acc.put(o);
+        }
+        root.put("accounts", acc);
+        JSONArray pr = new JSONArray();
+        for (Prompt p : prompts) pr.put(p.toJson());
+        root.put("prompts", pr);
+        JSONObject settings = new JSONObject();
+        settings.put("themePreset", themePreset());
+        settings.put("wallpaperAlpha", wallpaperAlpha());
+        settings.put("wallpaperBlur", wallpaperBlur());
+        settings.put("maxWarmTabs", maxWarmTabs());
+        settings.put("externalLinkMode", externalLinkMode());
+        settings.put("defaultAutoApprove", autoApprove());
+        settings.put("defaultAutoApproveMode", autoApproveMode());
+        settings.put("defaultGuardSensitive", guardSensitive());
+        settings.put("defaultAutoChoiceMode", defaultAutoChoiceMode());
+        settings.put("defaultAutoContinue", defaultAutoContinue());
+        settings.put("defaultAutoRetry", defaultAutoRetry());
+        settings.put("globalProxyEnabled", globalProxyEnabled());
+        settings.put("globalProxyScheme", globalProxyScheme());
+        settings.put("globalProxyHost", globalProxyHost());
+        settings.put("globalProxyPort", globalProxyPort());
+        root.put("settings", settings);
+        if (teamJson != null) root.put("team", new JSONObject(teamJson));
+        return root.toString(2);
+    }
+
+    /** Returns number of accounts imported. Existing names are skipped.
+     *  When includeSecuritySettings is false (the safe import, M1),
+     *  proxy/automation fields from the file are ignored: imported
+     *  accounts start with automation off, guard on, no proxy, and
+     *  global defaults/proxy are left untouched. */
+    public int importBackupJson(String json, boolean includeSecuritySettings)
+            throws Exception {
+        JSONObject root = new JSONObject(json);
+        String app = root.optString("app", "");
+        if (!app.equals("my-muses") && !app.equals("museng-switcher")
+                && !app.equals("museng")) {
+            throw new IllegalArgumentException("bukan backup My Muses");
+        }
+        if (root.optInt("version", 0) > 3) {
+            throw new IllegalArgumentException("versi backup terlalu baru");
+        }
+        int added = 0;
+        JSONArray acc = root.optJSONArray("accounts");
+        if (acc != null) {
+            for (int i = 0; i < acc.length(); i++) {
+                JSONObject o = acc.getJSONObject(i);
+                String name = o.optString("name", "").trim();
+                if (name.isEmpty()) continue;
+                boolean exists = false;
+                for (Account a : accounts) if (a.name.equalsIgnoreCase(name)) { exists = true; break; }
+                if (exists) continue;
+                Account a = addAccount(name, o.optString("note", ""),
+                        o.optInt("color", 0xFF0F766E));
+                a.pinned = o.optBoolean("pinned", false);
+                a.desktopUa = o.optBoolean("desktopUa", false);
+                if (includeSecuritySettings && o.has("autoApprove")) {
+                    a.autoApprove = o.optBoolean("autoApprove", false);
+                    a.autoApproveMode = o.optString("autoApproveMode", "once");
+                    a.autoChoiceMode = o.optString("autoChoiceMode", "off");
+                    a.autoContinue = o.optBoolean("autoContinue", false);
+                    a.autoRetry = o.optBoolean("autoRetry", false);
+                    a.guardSensitive = o.optBoolean("guardSensitive", true);
+                    a.keepAwake = o.optBoolean("keepAwake", false);
+                    a.proxyEnabled = o.optBoolean("proxyEnabled", false);
+                    a.proxyScheme = o.optString("proxyScheme", "http");
+                    a.proxyHost = o.optString("proxyHost", "");
+                    a.proxyPort = o.optInt("proxyPort", 0);
+                } else {
+                    // Safe import: never inherit automation/proxy.
+                    a.autoApprove = false;
+                    a.autoChoiceMode = "off";
+                    a.autoContinue = false;
+                    a.autoRetry = false;
+                    a.guardSensitive = true;
+                    a.proxyEnabled = false;
+                    a.proxyHost = "";
+                    a.proxyPort = 0;
+                }
+                added++;
+            }
+        }
+        JSONArray pr = root.optJSONArray("prompts");
+        if (pr != null) {
+            for (int i = 0; i < pr.length(); i++) {
+                Prompt p = Prompt.fromJson(pr.getJSONObject(i));
+                boolean exists = false;
+                for (Prompt q : prompts) if (q.title.equalsIgnoreCase(p.title)) { exists = true; break; }
+                if (!exists && !p.body.isEmpty()) {
+                    p.id = UUID.randomUUID().toString();
+                    prompts.add(p);
+                }
+            }
+        }
+        JSONObject settings = root.optJSONObject("settings");
+        if (settings != null) {
+            setThemePreset(settings.optInt("themePreset", themePreset()));
+            setWallpaperAlpha(settings.optInt("wallpaperAlpha", wallpaperAlpha()));
+            setWallpaperBlur(settings.optBoolean("wallpaperBlur", wallpaperBlur()));
+            setMaxWarmTabs(settings.optInt("maxWarmTabs", maxWarmTabs()));
+            setExternalLinkMode(settings.optString("externalLinkMode", externalLinkMode()));
+            if (includeSecuritySettings) {
+                setAutoApprove(settings.optBoolean("defaultAutoApprove", autoApprove()));
+                setAutoApproveMode(settings.optString("defaultAutoApproveMode", autoApproveMode()));
+                setGuardSensitive(settings.optBoolean("defaultGuardSensitive", guardSensitive()));
+                setDefaultAutoChoiceMode(settings.optString("defaultAutoChoiceMode", defaultAutoChoiceMode()));
+                setDefaultAutoContinue(settings.optBoolean("defaultAutoContinue", defaultAutoContinue()));
+                setDefaultAutoRetry(settings.optBoolean("defaultAutoRetry", defaultAutoRetry()));
+                setGlobalProxy(settings.optBoolean("globalProxyEnabled", false),
+                        settings.optString("globalProxyScheme", "http"),
+                        settings.optString("globalProxyHost", ""),
+                        settings.optInt("globalProxyPort", 0));
+            }
+        }
+        saveAccounts();
+        savePrompts();
+        return added;
+    }
+}

@@ -1,2 +1,115 @@
-# MyMuses
-My Muses — pengelola multi-akun Muse yang ringan: otomasi per akun, ruang tim, tema+wallpaper, sesi mengambang, proxy, Shizuku opsional
+# My Muses v3.1.0
+
+Manajer multi-akun Muse untuk Android. Tiap akun punya tab WebView dengan
+sesi login terisolasi, jadi pindah akun tidak perlu login ulang.
+
+Package baru `id.jek.museng` — bisa dipasang berdampingan dengan
+museng-switcher lama (`org.museswitcher.plus`) untuk dibandingkan.
+Karena package berbeda, akun perlu login sekali lagi di app ini.
+
+## Yang diperbaiki dari v1.1.0
+
+- **Auto-approve yang benar-benar jalan.** Bridge lama hanya mengenali label
+  persis `allow`/`approve`/`izinkan`/`setujui`/`always allow`, tidak pernah
+  menekan **Tinjau/Review** untuk membuka kartu izin, dan tidak mengenali
+  **Allow once / Izinkan sekali**. Bridge baru: tekan Tinjau (hanya pada kartu
+  yang konteksnya permintaan izin) → tunggu sheet muncul → tekan
+  Izinkan sekali / Selalu izinkan sesuai pengaturan, termasuk pilihan
+  berbentuk radio + tombol konfirmasi. Konfigurasi dibaca ulang tiap scan,
+  jadi tidak reset setelah navigasi.
+- **Link tidak crash / tidak mati.** Link Muse & login tetap di tab akun;
+  link web luar dibuka di browser HP atau tab overlay di dalam app
+  (pengaturan); link aplikasi lain (`intent:`, WhatsApp, `tel:`, `mailto:`,
+  dll) diteruskan ke aplikasinya dan kalau tidak ada, app memberi tahu.
+  Popup `target=_blank`/`window.open` mendapat tab overlay sungguhan dengan
+  profil yang sama, bukan WebView tersembunyi yang dihancurkan di tengah jalan.
+  Download `blob:`/`data:` disimpan ke folder Download; download https lewat
+  DownloadManager dengan cookie profil.
+- **Tab latar tidak membeku dan tidak rakus RAM.** Maksimum 3 tab hangat
+  (bisa diatur 1–5), sisanya dilepas dari RAM (sesi tetap tersimpan).
+  Tab hangat tetap terpasang di belakang UI supaya Muse yang sedang bekerja
+  di akun lain tidak berhenti.
+- **Ukuran 113 KB** (sebelumnya 16 MB) — Java native tanpa Compose.
+
+## Fitur
+
+- Akun: tambah/edit/hapus/pin/cari, warna avatar, catatan/role, status
+  login & bekerja, terakhir dibuka, mode desktop per akun, logout per akun.
+- Isolasi sesi: AndroidX WebKit `MULTI_PROFILE` bila WebView HP mendukung;
+  bila tidak, fallback snapshot cookie terenkripsi AndroidKeyStore dengan
+  1 tab aktif. Status isolasi ditampilkan apa adanya di layar Akun.
+- Otomasi per akun/sesi (menu ⋮ tiap akun atau chip ⚡ di tab akun):
+  auto-approve izin (sekali/selalu), auto-choice pilihan Muse
+  (aman/agresif — memilih opsi yang melanjutkan progres, misalnya
+  "Prompt sudah sesuai, kerjakan" vs "Ada yang mau saya ubah dulu";
+  tidak memilih saat Muse masih bekerja atau pengguna sedang mengetik),
+  auto-lanjut (Continue, maks 5x), auto-retry error (maks 3x),
+  pengaman sensitif, dan layar tetap menyala saat Muse bekerja.
+  Pengaturan global hanya default untuk akun baru, dengan tombol
+  "Terapkan default ke semua akun".
+- Prompt cepat (diisi ke kolom chat, tidak terkirim otomatis), broadcast
+  prompt berurutan ke beberapa akun, handoff konteks ke akun lain.
+- Cari di halaman, salin URL, buka di browser, upload file, mic/kamera
+  untuk fitur suara Muse, notifikasi Muse selesai / perlu login ulang.
+- Keamanan: PIN kunci app (hash bersalt), blokir screenshot opsional,
+  backup hanya daftar akun + prompt. **Cookie/sesi sengaja tidak bisa
+  diekspor/disinkron** — cookie adalah kunci akun.
+- Tema 5 preset (Emerald, Violet, Sunset, Ocean, Paper) + impor wallpaper
+  dari galeri dengan slider transparansi UI dan blur opsional.
+- Sesi mengambang: bubble ⚡ di atas aplikasi lain untuk pindah akun,
+  kirim prompt cepat, dan nyala/matikan otomasi akun terpilih.
+- Ruang Tim: ruangan/divisi, chat ruangan dengan mention @nama, polling,
+  kartu approval Setuju/Tolak (permintaan sensitif yang dilewati otomasi
+  otomatis jadi kartu di sini), papan stok konten menunggu→ACC→tayang,
+  daftar skill + transfer skill ke akun/ruangan, statistik aktivitas tim.
+  Pesan ruangan diteruskan ke akun anggota lewat antrean broadcast
+  (diisi ke composer, pengguna menekan Kirim di tiap akun) — bukan chat
+  antar-Muse yang ajaib, dan app mengatakannya apa adanya.
+- Proxy manual per akun dan proxy semua akun (HTTP/SOCKS5). Batasan
+  WebView: proxy berlaku untuk seluruh tab selama akun itu aktif.
+- Cek status VPN dan IP keluar.
+- Shizuku opsional: sekali ketuk menyiapkan izin overlay, notifikasi,
+  mic/kamera, install update, dan whitelist baterai. App tetap jalan
+  tanpa Shizuku.
+- Update langsung dari aplikasi lewat GitHub Releases
+  zakaria-11/MyMuses (perlu repo + release dibuat dulu).
+
+## Catatan jujur
+
+- Auto-approve menekan tombol izin atas namamu. Mode "izinkan sekali"
+  adalah pilihan paling aman; pengaman sensitif mengurangi risiko, tapi
+  tetap periksa berkala apa yang Muse kerjakan.
+- Notifikasi "selesai" bergantung pada tab akun yang masih hangat dan
+  Android tidak membekukan app; kalau app ditutup paksa, tidak ada notifikasi.
+- Login Google di WebView kadang ditolak Google; login Meta/email adalah
+  jalur utama. User-agent sudah dibersihkan dari penanda `; wv`.
+- App ini membuka muse.ai di WebView per akun; bukan app resmi Meta.
+
+## Build
+
+`./build-manual.sh` (javac + aapt2 + d8 + apksigner, tanpa Gradle daemon)
+menghasilkan `~/workspace/your_files/MyMuses-v3.1.0.apk`.
+File Gradle juga disertakan untuk dibuka di Android Studio.
+
+## Hemat & anti-kill
+
+- APK ±177 KB (app contoh lama ±15,8 MB — sekitar 89x lebih kecil),
+  tanpa Compose/framework UI berat; UI native programmatic.
+- Tab akun idle di latar di-pause (timer JS beku, CPU mendekati nol) dan
+  prioritas renderer-nya dilepas agar Android bisa merebut memori tab
+  idle, bukan membunuh app. Akun yang sedang bekerja tetap jalan penuh.
+- Tekanan memori (onTrimMemory) membuang tab idle sebelum proses dibunuh.
+- Bridge scan adaptif: 1,5 detik saat terlihat, 6 detik di latar.
+- Mode jaga tetap hidup (opsional): foreground service ringan tanpa
+  wake lock + pengecualian baterai, supaya HiOS/Android tidak membunuh
+  sesi di latar.
+- Tab hangat bawaan maks 3 (bisa 1-5). Tiap tab WebView tetap memakai
+  RAM puluhan MB dari halaman Muse-nya sendiri; itu batas WebView,
+  bukan app ini. Di HP 3-4 GB, 2-3 tab hangat adalah titik manisnya.
+
+## Backup / impor-ekspor
+
+Ekspor backup berisi daftar akun, prompt, otomasi per akun, proxy, tema,
+dan data Ruang Tim. Sesi login/cookie tidak ikut: cookie per profil
+WebView tidak bisa dikeluarkan Android, dan file sesi adalah kunci
+master akun. Pindah HP = impor backup, lalu login ulang sekali per akun.
