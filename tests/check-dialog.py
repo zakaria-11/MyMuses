@@ -5,7 +5,7 @@ checks={
  'semua dialog scroll lewat dialogScroll': s.count('new NestedScrollView(this)')==2,  # scrollPage + dialogScroll
  'radio standar ber-ID': 'r.setId(View.generateViewId())' in s and 'setButtonDrawable(null)' not in s,
  'tanpa prefix radio custom': '"●  "' not in s and '"☑  "' not in s,
- 'track switch terlihat': 'new int[]{pal.accent, pal.border}' in s,
+ 'track switch terlihat': 'makeSwitch(title, checked, pal.muted, pal.border)' in s and 'new int[]{pal.accent, offTrack}' in s,
  'status inline otomasi': 'setStatus.accept(' in s,
 }
 for k,v in checks.items(): print(('OK ' if v else 'FAIL ')+k)

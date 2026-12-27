@@ -369,6 +369,18 @@ public final class Store {
 
     public boolean guardSensitive() { return safeBoolean("guardSensitive", true); }
     public void setGuardSensitive(boolean v) { prefs.edit().putBoolean("guardSensitive", v).apply(); }
+    // Posisi panel/bubble melayang tersimpan (v4.3.2): -1 = belum
+    // pernah digeser, pakai posisi bawaan relatif bubble.
+    public int panelX() { return safeInt("panelX", -1); }
+    public int panelY() { return safeInt("panelY", -1); }
+    public void setPanelPos(int x, int y) {
+        prefs.edit().putInt("panelX", x).putInt("panelY", y).apply();
+    }
+    public int bubbleX() { return safeInt("bubbleX", -1); }
+    public int bubbleY() { return safeInt("bubbleY", -1); }
+    public void setBubblePos(int x, int y) {
+        prefs.edit().putInt("bubbleX", x).putInt("bubbleY", y).apply();
+    }
 
     public int autoApproveCount() { return safeInt("autoApproveCount", 0); }
     public int bumpAutoApproveCount() { return bumpCounter("autoApproveCount"); }

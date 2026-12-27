@@ -44,6 +44,7 @@ if [ "$APK_ONLY" -eq 0 ]; then
     app/src/main/java/id/jek/museng/HubPolicy.java \
     app/src/main/java/id/jek/museng/InternalIntentAuth.java \
     app/src/main/java/id/jek/museng/LinkPolicy.java \
+    app/src/main/java/id/jek/museng/PanelLayoutPolicy.java \
     app/src/main/java/id/jek/museng/PreSendGate.java \
     app/src/main/java/id/jek/museng/SessionPoolPolicy.java \
     app/src/main/java/id/jek/museng/ViewTreeGuard.java \
@@ -52,6 +53,7 @@ if [ "$APK_ONLY" -eq 0 ]; then
   for t in ApprovalPolicyTest ApproveAllPolicyTest BackPolicyTest \
       BridgeGatePolicyTest \
       HubPolicyTest InternalIntentAuthTest LinkPolicyTest \
+      PanelLayoutPolicyTest \
       PreSendGateTest SessionPoolPolicyTest ViewTreeGuardTest \
       WebPermissionPolicyTest; do
     java -cp "$OUT" "id.jek.museng.$t" > "$OUT/$t.log" 2>&1 || {

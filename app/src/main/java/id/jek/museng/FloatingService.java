@@ -22,6 +22,8 @@ import android.content.Context;
 import android.content.res.ColorStateList;
 import android.view.ContextThemeWrapper;
 
+import androidx.core.view.ViewCompat;
+import androidx.core.view.WindowInsetsCompat;
 import androidx.core.widget.NestedScrollView;
 
 import com.google.android.material.button.MaterialButton;
@@ -46,6 +48,13 @@ public class FloatingService extends Service {
     private String selectedAccountId;
     private boolean approveConfirmArmed;
     private long approveConfirmAt;
+    // Konfirmasi dua ketuk mematikan guard dari panel overlay
+    // (dialog activity tidak bisa tampil dari service).
+    private long guardConfirmAt;
+    // Tinggi keyboard terakhir dari insets panel; panel di-clamp
+    // di atasnya dan di atas bottom nav (bug HP v4.3.1).
+    private int panelImeBottom;
+    private int panelMaxHeightPx;
     private final android.os.Handler handler =
             new android.os.Handler(android.os.Looper.getMainLooper());
     // While the panel is open, re-check the PIN grace period so the
@@ -165,12 +174,93 @@ public class FloatingService extends Service {
                 Math.min(bubbleParams.y, screenHeight() - size));
     }
 
-    private void clampPanel(int widthDp) {
-        int w = Ui.dp(this, widthDp);
-        panelParams.x = Math.max(0,
-                Math.min(panelParams.x, Math.max(0, screenWidth() - w)));
-        panelParams.y = Math.max(0, Math.min(panelParams.y,
-                Math.max(0, screenHeight() - Ui.dp(this, 200))));
+    /** Cadangan bawah panel: bottom nav aplikasi (~80dp) + margin,
+     *  supaya panel tidak menutupi nav Setelan walau melayang di
+     *  atas aplikasi sendiri. */
+    private int panelNavReserve() { return Ui.dp(this, 96); }
+
+    private void clampPanel(int widthDp, int heightPx) {
+        panelParams.x = PanelLayoutPolicy.clampX(
+                panelParams.x, Ui.dp(this, widthDp), screenWidth());
+        panelParams.y = PanelLayoutPolicy.clampY(panelParams.y,
+                heightPx, screenHeight(), panelNavReserve(),
+                panelImeBottom);
+    }
+
+    /** Hitung ulang tinggi maksimum + posisi panel dari insets
+     *  keyboard terakhir, lalu terapkan ke window. */
+    private void relayoutPanel() {
+        if (panel == null || panelParams == null || wm == null) return;
+        panelMaxHeightPx = PanelLayoutPolicy.maxPanelHeight(
+                screenHeight(), Ui.dp(this, 24), panelNavReserve(),
+                panelImeBottom, Ui.dp(this, 560), Ui.dp(this, 240));
+        int h = panel.getHeight() > 0
+                ? Math.min(panel.getHeight(), panelMaxHeightPx)
+                : panelMaxHeightPx;
+        clampPanel(panelParams.width / Math.max(1,
+                getResources().getDisplayMetrics().densityDpi / 160),
+                h);
+        try { wm.updateViewLayout(panel, panelParams); }
+        catch (Throwable ignored) { }
+        panel.requestLayout();
+    }
+
+    /** Insets IME panel: keyboard terbuka -> panel menyusut dan
+     *  naik di atas keyboard, tidak tertutup di belakangnya. */
+    private void watchPanelInsets(View v) {
+        ViewCompat.setOnApplyWindowInsetsListener(v, (view, insets) -> {
+            // Target akhir IME saja: nilai animasi per frame membuat
+            // panel berkedip/bergeser beruntun.
+            int ime = PanelLayoutPolicy.effectiveIme(
+                    insets.isVisible(WindowInsetsCompat.Type.ime()),
+                    insets.getInsetsIgnoringVisibility(
+                            WindowInsetsCompat.Type.ime()).bottom);
+            if (PanelLayoutPolicy.imeTargetChanged(panelImeBottom, ime)) {
+                panelImeBottom = ime;
+                view.post(this::relayoutPanel);
+            }
+            return insets;
+        });
+        ViewCompat.requestApplyInsets(v);
+    }
+
+    /** Seret panel dari judulnya ke posisi aman; posisi tersimpan
+     *  dan selalu di-clamp di atas nav/keyboard. */
+    private void makePanelDraggable(View handle, int widthDp) {
+        handle.setOnTouchListener(new View.OnTouchListener() {
+            private int startX, startY;
+            private float touchX, touchY;
+            @Override
+            public boolean onTouch(View v, MotionEvent event) {
+                if (panel == null || panelParams == null) return false;
+                switch (event.getAction()) {
+                    case MotionEvent.ACTION_DOWN:
+                        startX = panelParams.x;
+                        startY = panelParams.y;
+                        touchX = event.getRawX();
+                        touchY = event.getRawY();
+                        return true;
+                    case MotionEvent.ACTION_MOVE:
+                        panelParams.x = startX
+                                + (int) (event.getRawX() - touchX);
+                        panelParams.y = startY
+                                + (int) (event.getRawY() - touchY);
+                        int h = panel.getHeight() > 0
+                                ? panel.getHeight() : panelMaxHeightPx;
+                        clampPanel(widthDp, h);
+                        try { wm.updateViewLayout(panel, panelParams); }
+                        catch (Throwable ignored) { }
+                        return true;
+                    case MotionEvent.ACTION_UP:
+                        if (store != null) {
+                            store.setPanelPos(panelParams.x, panelParams.y);
+                        }
+                        return true;
+                    default:
+                        return false;
+                }
+            }
+        });
     }
 
     @Override
@@ -294,8 +384,11 @@ public class FloatingService extends Service {
                 WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE,
                 PixelFormat.TRANSLUCENT);
         bubbleParams.gravity = Gravity.TOP | Gravity.START;
-        bubbleParams.x = Ui.dp(this, 16);
-        bubbleParams.y = Ui.dp(this, 220);
+        bubbleParams.x = store.bubbleX() >= 0
+                ? store.bubbleX() : Ui.dp(this, 16);
+        bubbleParams.y = store.bubbleY() >= 0
+                ? store.bubbleY() : Ui.dp(this, 220);
+        clampBubble();
         bubble = buildBubbleView();
         try {
             wm.addView(bubble, bubbleParams);
@@ -339,6 +432,9 @@ public class FloatingService extends Service {
                     return true;
                 }
                 case MotionEvent.ACTION_UP:
+                    if (moved && store != null) {
+                        store.setBubblePos(bubbleParams.x, bubbleParams.y);
+                    }
                     if (!moved) {
                         if (System.currentTimeMillis() - downAt > 550) {
                             // Long-press: menu bubble.
@@ -373,7 +469,8 @@ public class FloatingService extends Service {
             lockedCol.setPadding(Ui.dp(this, 16), Ui.dp(this, 14),
                     Ui.dp(this, 16), Ui.dp(this, 14));
             lockedCol.setElevation(Ui.dp(this, 10));
-            lockedCol.addView(Ui.text(this, "My Muses terkunci", 16, pal.text, true));
+            TextView lockedTitle = Ui.text(this, "My Muses terkunci ⠿", 16, pal.text, true);
+            lockedCol.addView(lockedTitle);
             TextView lockedSub = Ui.text(this,
                     "Buka aplikasi dan masukkan PIN dulu untuk memakai panel ini.",
                     13, pal.muted, false);
@@ -406,11 +503,19 @@ public class FloatingService extends Service {
                                     ? WindowManager.LayoutParams.FLAG_SECURE : 0),
                     PixelFormat.TRANSLUCENT);
             panelParams.gravity = Gravity.TOP | Gravity.START;
-            panelParams.x = bubbleParams.x - Ui.dp(this, 40);
-            panelParams.y = bubbleParams.y + Ui.dp(this, 64);
-            clampPanel(300);
+            panelParams.softInputMode =
+                    WindowManager.LayoutParams.SOFT_INPUT_ADJUST_RESIZE;
+            panelParams.x = store.panelX() >= 0 ? store.panelX()
+                    : bubbleParams.x - Ui.dp(this, 40);
+            panelParams.y = store.panelY() >= 0 ? store.panelY()
+                    : bubbleParams.y + Ui.dp(this, 64);
+            panelImeBottom = 0;
+            clampPanel(300, Ui.dp(this, 200));
+            makePanelDraggable(lockedTitle, 300);
+            watchPanelInsets(lockedCol);
             try {
                 wm.addView(panel, panelParams);
+                panel.post(this::relayoutPanel);
             } catch (Throwable t) {
                 panel = null;
             }
@@ -426,7 +531,8 @@ public class FloatingService extends Service {
         col.setElevation(Ui.dp(this, 10));
 
         LinearLayout header = Ui.row(this);
-        header.addView(Ui.text(this, "My Muses — Panel", 16, pal.text, true), Ui.weight());
+        TextView panelTitle = Ui.text(this, "My Muses — Panel ⠿", 16, pal.text, true);
+        header.addView(panelTitle, Ui.weight());
         TextView close = Ui.text(this, "✕", 16, pal.muted, true);
         close.setPadding(Ui.dp(this, 8), Ui.dp(this, 4), Ui.dp(this, 4), Ui.dp(this, 4));
         close.setOnClickListener(v -> togglePanel());
@@ -512,13 +618,15 @@ public class FloatingService extends Service {
         stop.setLayoutParams(slp);
         col.addView(stop);
 
-        final int maxPanelHeight = Math.min(Ui.dp(this, 560),
-                (int) (screenHeight() * 0.82f));
+        panelImeBottom = 0;
+        panelMaxHeightPx = PanelLayoutPolicy.maxPanelHeight(
+                screenHeight(), Ui.dp(this, 24), panelNavReserve(), 0,
+                Ui.dp(this, 560), Ui.dp(this, 240));
         NestedScrollView scroll = new NestedScrollView(this) {
             @Override
             protected void onMeasure(int widthSpec, int heightSpec) {
                 int capped = MeasureSpec.makeMeasureSpec(
-                        maxPanelHeight, MeasureSpec.AT_MOST);
+                        panelMaxHeightPx, MeasureSpec.AT_MOST);
                 super.onMeasure(widthSpec, capped);
             }
         };
@@ -542,13 +650,20 @@ public class FloatingService extends Service {
                                 ? WindowManager.LayoutParams.FLAG_SECURE : 0),
                 PixelFormat.TRANSLUCENT);
         panelParams.gravity = Gravity.TOP | Gravity.START;
-        panelParams.x = bubbleParams.x - Ui.dp(this, 40);
-        panelParams.y = bubbleParams.y + Ui.dp(this, 64);
-        clampPanel(320);
-        panelParams.y = Math.min(panelParams.y,
-                Math.max(0, screenHeight() - maxPanelHeight));
+        // Keyboard prompt cepat: window menyusut (adjustResize) dan
+        // insets IME menggeser panel ke atas keyboard.
+        panelParams.softInputMode =
+                WindowManager.LayoutParams.SOFT_INPUT_ADJUST_RESIZE;
+        panelParams.x = store.panelX() >= 0 ? store.panelX()
+                : bubbleParams.x - Ui.dp(this, 40);
+        panelParams.y = store.panelY() >= 0 ? store.panelY()
+                : bubbleParams.y + Ui.dp(this, 64);
+        clampPanel(320, panelMaxHeightPx);
+        makePanelDraggable(panelTitle, 320);
+        watchPanelInsets(scroll);
         try {
             wm.addView(panel, panelParams);
+            panel.post(this::relayoutPanel);
             handler.removeCallbacks(pinWatch);
             handler.postDelayed(pinWatch, 5000);
         } catch (Throwable t) {
@@ -827,10 +942,40 @@ public class FloatingService extends Service {
             row.setPadding(0, Ui.dp(this, 6), 0, 0);
             for (int j = i; j < Math.min(i + 2, rows.length); j++) {
                 final String key = rows[j][0];
-                MaterialButton b = smallButton(
-                        rows[j][1] + ": " + quickState(key));
+                String state = quickState(key);
+                boolean guardWarn = "guard".equals(key)
+                        && PanelLayoutPolicy.guardWarning(state);
+                boolean guardArmed = "guard".equals(key)
+                        && PanelLayoutPolicy.twoTapValid(guardConfirmAt,
+                                System.currentTimeMillis(), 6000);
+                MaterialButton b = smallButton(guardArmed
+                        ? "⚠ Ketuk lagi: matikan guard"
+                        : (guardWarn ? "⚠ " : "")
+                                + rows[j][1] + ": " + state);
+                if (guardWarn || guardArmed) {
+                    b.setTextColor(pal.warn);
+                    b.setStrokeColor(ColorStateList.valueOf(pal.warn));
+                }
                 b.setOnClickListener(v -> {
                     if (!guardPanelAction()) return;
+                    boolean turnOn = !"ON".equals(quickState(key));
+                    if (PanelLayoutPolicy.guardNeedsConfirm(key, turnOn)
+                            && !PanelLayoutPolicy.twoTapValid(
+                                    guardConfirmAt,
+                                    System.currentTimeMillis(), 6000)) {
+                        guardConfirmAt = System.currentTimeMillis();
+                        Toast.makeText(this,
+                                "Guard sensitif mati = otomasi bisa "
+                                        + "menyetujui pembayaran, hapus "
+                                        + "permanen, kata sandi, dan kode "
+                                        + "verifikasi tanpa dilewati. "
+                                        + "Ketuk lagi untuk mematikan.",
+                                Toast.LENGTH_LONG).show();
+                        togglePanel();
+                        togglePanel();
+                        return;
+                    }
+                    guardConfirmAt = 0;
                     toggleAll(key);
                     togglePanel();
                     togglePanel();

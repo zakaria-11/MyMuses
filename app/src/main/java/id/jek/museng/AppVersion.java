@@ -7,8 +7,8 @@ package id.jek.museng;
  * Naikkan versi HANYA di sini (+ judul README).
  */
 public final class AppVersion {
-    public static final int CODE = 431;
-    public static final String NAME = "4.3.1";
+    public static final int CODE = 432;
+    public static final String NAME = "4.3.2";
 
     private AppVersion() { }
 }

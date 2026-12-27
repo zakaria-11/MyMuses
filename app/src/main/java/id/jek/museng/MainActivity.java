@@ -173,6 +173,8 @@ public class MainActivity extends AppCompatActivity {
     private FrameLayout content;
     private NavigationBarView bottomNav;
     private boolean navSyncing;
+    private int imeBottomPx;
+    private int lastBarsBottomPx = -1;
     private FrameLayout overlayRoot;
     private FrameLayout lockRoot;
     // Render tidak boleh reentrant: render() di tengah renderInternal()
@@ -1146,7 +1148,8 @@ public class MainActivity extends AppCompatActivity {
         // dibuat sekali di onCreate dan tidak pernah ditugaskan ulang
         // ke descendant; render hanya mengganti isi content.
         content.removeAllViews();
-        bottomNav.setVisibility(View.VISIBLE);
+        bottomNav.setVisibility(PanelLayoutPolicy.bottomNavVisible(
+                imeBottomPx) ? View.VISIBLE : View.GONE);
         refreshBottomNav();
         View screenView;
         switch (screen) {
@@ -1279,11 +1282,35 @@ public class MainActivity extends AppCompatActivity {
             androidx.core.graphics.Insets bars = insets.getInsets(
                     WindowInsetsCompat.Type.systemBars()
                             | WindowInsetsCompat.Type.displayCutout());
-            androidx.core.graphics.Insets ime = insets.getInsets(
-                    WindowInsetsCompat.Type.ime());
+            // Target akhir IME, bukan nilai animasi per frame:
+            // menerapkan tiap frame membuat WebView ter-resize
+            // beruntun, blank, dan bottom nav melompat berkedip
+            // tiap keyboard buka/tutup (video HP v4.3.1).
+            int effIme = PanelLayoutPolicy.effectiveIme(
+                    insets.isVisible(WindowInsetsCompat.Type.ime()),
+                    insets.getInsetsIgnoringVisibility(
+                            WindowInsetsCompat.Type.ime()).bottom);
+            if (!PanelLayoutPolicy.imeTargetChanged(imeBottomPx, effIme)
+                    && bars.bottom == lastBarsBottomPx) {
+                return insets;
+            }
+            imeBottomPx = effIme;
+            lastBarsBottomPx = bars.bottom;
+            androidx.core.graphics.Insets ime =
+                    androidx.core.graphics.Insets.of(0, 0, 0, effIme);
+            // Keyboard terbuka: padding bawah = IME saja dan bottom
+            // nav sembunyi, jadi composer Tim menempel tepat di
+            // atas keyboard tanpa area kosong besar (bug v4.3.1).
+            // Tertutup: padding = navigation bar sistem.
             v.setPadding(baseLeft + bars.left, baseTop + bars.top,
                     baseRight + bars.right,
-                    baseBottom + Math.max(bars.bottom, ime.bottom));
+                    baseBottom + PanelLayoutPolicy.rootBottomPadding(
+                            bars.bottom, ime.bottom));
+            if (bottomNav != null) {
+                bottomNav.setVisibility(
+                        PanelLayoutPolicy.bottomNavVisible(ime.bottom)
+                                ? View.VISIBLE : View.GONE);
+            }
             return insets;
         });
         ViewCompat.requestApplyInsets(root);
@@ -2048,10 +2075,20 @@ public class MainActivity extends AppCompatActivity {
         col.addView(switchRow("Auto-retry saat error",
                 "Tekan Coba lagi saat koneksi/error. Maks 3x, jeda 15 detik.",
                 a.autoRetry, v -> { a.autoRetry = v; store.saveAccounts(); }));
-        col.addView(switchRow("Lewati pembayaran & data sensitif",
+        col.addView(switchRowConfirmOff("Lewati pembayaran & data sensitif",
                 "Otomasi berhenti untuk pembayaran, hapus permanen, kata sandi, "
                         + "kode verifikasi, dan lokasi.",
-                a.guardSensitive, v -> { a.guardSensitive = v; store.saveAccounts(); }));
+                a.guardSensitive,
+                "Matikan guard sensitif?",
+                "Guard mati untuk akun ini: otomasi bisa menyetujui "
+                        + "pembayaran, hapus permanen, kata sandi, kode "
+                        + "verifikasi, dan lokasi tanpa dilewati.",
+                v -> {
+                    a.guardSensitive = v;
+                    store.saveAccounts();
+                    if (!v) setStatus.accept("⚠ Guard sensitif MATI untuk "
+                            + a.name + ".");
+                }));
         TextView webPermTitle = Ui.text(this,
                 "Izin browser/situs (mic/kamera)", 15, pal.text, false);
         webPermTitle.setPadding(0, Ui.dp(this, 12), 0, 0);
@@ -2703,6 +2740,22 @@ public class MainActivity extends AppCompatActivity {
      * its state, so it looks stuck ON until the menu is closed. The whole
      * row is tappable and the pill repaints immediately with our colors.
      */
+    /** Satu-satunya konstruksi SwitchMaterial di app (ber-ID,
+     *  warna state jujur). offThumb/offTrack = warna state OFF. */
+    private SwitchMaterial makeSwitch(String title, boolean checked,
+                                      int offThumb, int offTrack) {
+        SwitchMaterial sw = new SwitchMaterial(this);
+        sw.setId(View.generateViewId());
+        sw.setChecked(checked);
+        sw.setContentDescription(title);
+        int[][] states = {{android.R.attr.state_checked}, {}};
+        sw.setThumbTintList(new ColorStateList(states,
+                new int[]{pal.onAccent, offThumb}));
+        sw.setTrackTintList(new ColorStateList(states,
+                new int[]{pal.accent, offTrack}));
+        return sw;
+    }
+
     private LinearLayout switchRow(String title, String desc, boolean checked,
                                    java.util.function.Consumer<Boolean> onChange) {
         LinearLayout row = Ui.row(this);
@@ -2715,15 +2768,7 @@ public class MainActivity extends AppCompatActivity {
             texts.addView(d);
         }
         row.addView(texts, Ui.weight());
-        SwitchMaterial sw = new SwitchMaterial(this);
-        sw.setId(View.generateViewId());
-        sw.setChecked(checked);
-        sw.setContentDescription(title);
-        int[][] states = {{android.R.attr.state_checked}, {}};
-        sw.setThumbTintList(new ColorStateList(states,
-                new int[]{pal.onAccent, pal.muted}));
-        sw.setTrackTintList(new ColorStateList(states,
-                new int[]{pal.accent, pal.border}));
+        SwitchMaterial sw = makeSwitch(title, checked, pal.muted, pal.border);
         final boolean[] state = {checked};
         Runnable apply = () -> {
             state[0] = !state[0];
@@ -2741,6 +2786,78 @@ public class MainActivity extends AppCompatActivity {
         row.setContentDescription(title);
         row.setOnClickListener(v -> apply.run());
         return row;
+    }
+
+    /** Switch yang mematikan-nya wajib konfirmasi (guard sensitif):
+     *  state OFF tampil warna peringatan pada judul; batal pada
+     *  dialog mengembalikan switch ke ON, nilai tidak berubah.
+     *  Menyalakan kembali tanpa konfirmasi. */
+    private LinearLayout switchRowConfirmOff(String title, String desc,
+            boolean checked, String confirmTitle, String confirmMsg,
+            java.util.function.Consumer<Boolean> onChange) {
+        LinearLayout row = Ui.row(this);
+        row.setPadding(Ui.dp(this, 4), Ui.dp(this, 8), Ui.dp(this, 4), Ui.dp(this, 8));
+        LinearLayout texts = Ui.column(this);
+        TextView titleView = Ui.text(this,
+                (checked ? "" : "⚠ ") + title, 15,
+                checked ? pal.text : pal.warn, false);
+        texts.addView(titleView);
+        if (desc != null && !desc.isEmpty()) {
+            TextView d = Ui.text(this, desc, 12, pal.muted, false);
+            d.setPadding(0, Ui.dp(this, 2), Ui.dp(this, 10), 0);
+            texts.addView(d);
+        }
+        row.addView(texts, Ui.weight());
+        SwitchMaterial sw = makeSwitch(title, checked, pal.warn, pal.warn);
+        final boolean[] state = {checked};
+        Runnable paint = () -> {
+            titleView.setText((state[0] ? "" : "⚠ ") + title);
+            titleView.setTextColor(state[0] ? pal.text : pal.warn);
+        };
+        java.util.function.Consumer<Boolean> applyValue = v -> {
+            state[0] = v;
+            sw.setChecked(v);
+            paint.run();
+            onChange.accept(v);
+        };
+        Runnable toggle = () -> {
+            boolean target = !state[0];
+            if (!target) {
+                dialog(confirmTitle)
+                        .setMessage(confirmMsg)
+                        .setPositiveButton("Matikan guard",
+                                (d, w) -> applyValue.accept(false))
+                        .setNegativeButton("Batal", (d, w) -> {
+                            sw.setChecked(state[0]);
+                            paint.run();
+                        })
+                        .show();
+            } else {
+                applyValue.accept(true);
+            }
+        };
+        sw.setOnClickListener(v -> {
+            sw.setChecked(state[0]);
+            toggle.run();
+        });
+        row.addView(sw);
+        row.setClickable(true);
+        row.setFocusable(true);
+        row.setContentDescription(title);
+        row.setOnClickListener(v -> toggle.run());
+        return row;
+    }
+
+    private void confirmGuardOffAll(Runnable onConfirmed) {
+        dialog("Matikan guard sensitif semua akun?")
+                .setMessage("Guard mati = otomasi tidak lagi melewati "
+                        + "pembayaran, hapus permanen, kata sandi, kode "
+                        + "verifikasi, dan lokasi di semua akun. "
+                        + "Kartu seperti itu bisa disetujui otomatis.")
+                .setPositiveButton("Matikan guard",
+                        (d, w) -> onConfirmed.run())
+                .setNegativeButton("Batal", null)
+                .show();
     }
 
     private MaterialRadioButton radio(String label, boolean checked) {
@@ -2815,10 +2932,17 @@ public class MainActivity extends AppCompatActivity {
                         .show();
             });
             autoCard.addView(modeGroup);
-            autoCard.addView(switchRow("Default lewati pembayaran & data sensitif",
+            autoCard.addView(switchRowConfirmOff(
+                    "Default lewati pembayaran & data sensitif",
                     "Otomasi berhenti untuk pembayaran, hapus permanen, kata sandi, "
                             + "kode verifikasi, dan lokasi.",
-                    store.guardSensitive(), v -> store.setGuardSensitive(v)));
+                    store.guardSensitive(),
+                    "Matikan guard sensitif default?",
+                    "Akun baru akan lahir tanpa guard: otomasi bisa "
+                            + "menyetujui pembayaran, hapus permanen, "
+                            + "kata sandi, kode verifikasi, dan lokasi "
+                            + "tanpa dilewati.",
+                    v -> store.setGuardSensitive(v)));
         }
         TextView choiceDefaultTitle = Ui.text(this,
                 "Default auto-choice pilihan Muse", 15, pal.text, false);
@@ -4438,7 +4562,15 @@ public class MainActivity extends AppCompatActivity {
         col.addView(stockCard());
         col.addView(skillCard(room));
         col.addView(statsCard());
-        return scrollPage(col);
+        // Composer dipin di bawah layar, di luar scroll: daftar
+        // pesan menyusut saat keyboard terbuka dan composer selalu
+        // terlihat menempel di atas keyboard (bug v4.3.1).
+        LinearLayout page = Ui.column(this);
+        NestedScrollView sv = scrollPage(col);
+        page.addView(sv, new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f));
+        if (room != null) page.addView(teamComposerBar(room));
+        return page;
     }
 
     // ------------------------------------------------------------------
@@ -4695,7 +4827,11 @@ public class MainActivity extends AppCompatActivity {
                     new LinearLayout.LayoutParams(
                             Ui.dp(this, 110),
                             ViewGroup.LayoutParams.WRAP_CONTENT));
-            row.addView(Ui.text(this, r[1], 13, pal.text, false),
+            boolean guardOffRow = "Guard sensitif".equals(r[0])
+                    && "mati".equals(r[1]);
+            row.addView(Ui.text(this,
+                    guardOffRow ? "⚠ mati" : r[1], 13,
+                    guardOffRow ? pal.warn : pal.text, guardOffRow),
                     Ui.weight());
             col.addView(row);
         }
@@ -5025,10 +5161,26 @@ public class MainActivity extends AppCompatActivity {
             for (int j = i; j < Math.min(i + 2, rows.length); j++) {
                 final String key = rows[j][0];
                 String state = automationQuickState(key);
-                MaterialButton b = ghostButton(rows[j][1] + ": " + state);
+                boolean guardWarn = "guard".equals(key)
+                        && PanelLayoutPolicy.guardWarning(state);
+                MaterialButton b = ghostButton(
+                        (guardWarn ? "⚠ " : "") + rows[j][1] + ": " + state);
+                if (guardWarn) {
+                    b.setTextColor(pal.warn);
+                    b.setStrokeColor(ColorStateList.valueOf(pal.warn));
+                }
                 b.setOnClickListener(v -> {
-                    toggleAutomationAll(key);
-                    render();
+                    boolean turnOn = !"ON".equals(
+                            automationQuickState(key));
+                    if (PanelLayoutPolicy.guardNeedsConfirm(key, turnOn)) {
+                        confirmGuardOffAll(() -> {
+                            toggleAutomationAll(key);
+                            render();
+                        });
+                    } else {
+                        toggleAutomationAll(key);
+                        render();
+                    }
                 });
                 if (j > i) {
                     LinearLayout.LayoutParams lp = Ui.weight();
@@ -6000,10 +6152,26 @@ public class MainActivity extends AppCompatActivity {
             c.addView(bubble);
         }
 
-        TextInputEditText composer = input("Tulis pesan… sebut @NamaAkun untuk target tertentu",
+        return c;
+    }
+
+    /** Bilah composer Ruang Tim yang dipin di dasar layar (di luar
+     *  scroll): insets IME root membuatnya menempel tepat di atas
+     *  keyboard, daftar pesan di atasnya menyusut. */
+    private View teamComposerBar(TeamData.Room room) {
+        LinearLayout bar = Ui.column(this);
+        bar.setBackgroundColor(opaque(pal.surface));
+        bar.setPadding(Ui.dp(this, 16), Ui.dp(this, 10),
+                Ui.dp(this, 16), Ui.dp(this, 10));
+        TextInputEditText composer = input(
+                "Tulis pesan… sebut @NamaAkun untuk target tertentu",
                 "", true);
-        composer.setMinLines(2);
-        c.addView(composer);
+        composer.setMinLines(1);
+        composer.setMaxLines(4);
+        LinearLayout.LayoutParams clp = Ui.matchWrap();
+        clp.bottomMargin = Ui.dp(this, 8);
+        composer.setLayoutParams(clp);
+        bar.addView(composer);
         LinearLayout btns = Ui.row(this);
         MaterialButton send = primaryButton("Kirim ke tim");
         send.setOnClickListener(v -> {
@@ -6020,8 +6188,8 @@ public class MainActivity extends AppCompatActivity {
             render();
         });
         btns.addView(saveOnly);
-        c.addView(btns);
-        return c;
+        bar.addView(btns);
+        return bar;
     }
 
     private void sendToRoom(TeamData.Room room, String text) {

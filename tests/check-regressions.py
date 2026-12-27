@@ -130,6 +130,31 @@ def main():
     check("meta-data disabled tidak disentuh",
           'android:value="disabled"' in manifest)
 
+    # --- Bug HP v4.3.1 (panel/guard/composer) ---
+    floating = read("app/src/main/java/id/jek/museng/FloatingService.java")
+    check("panel clamp di atas nav+keyboard (PanelLayoutPolicy)",
+          "PanelLayoutPolicy.clampY" in floating
+          and "panelNavReserve" in floating
+          and "SOFT_INPUT_ADJUST_RESIZE" in floating
+          and "watchPanelInsets" in floating)
+    check("panel bisa digeser + posisi tersimpan",
+          "makePanelDraggable" in floating
+          and "setPanelPos" in floating and "setPanelPos" in store)
+    check("guard OFF warna peringatan panel+HUB+dialog",
+          "guardWarning" in floating and "guardWarning" in main_java
+          and "switchRowConfirmOff" in main_java)
+    check("matikan guard wajib konfirmasi",
+          "guardNeedsConfirm" in floating
+          and "guardNeedsConfirm" in main_java
+          and "confirmGuardOffAll" in main_java)
+    check("IME target akhir anti-flicker WebView/panel",
+          "effectiveIme" in main_java and "effectiveIme" in floating
+          and "imeTargetChanged" in main_java)
+    check("composer Tim dipin di luar scroll + IME root",
+          "teamComposerBar(room)" in main_java
+          and "rootBottomPadding" in main_java
+          and "bottomNavVisible" in main_java)
+
     failed = [n for n, ok in CHECKS if not ok]
     for name, ok in CHECKS:
         print(("OK " if ok else "FAIL ") + name)
