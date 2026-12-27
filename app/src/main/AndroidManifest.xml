@@ -70,7 +70,18 @@
             android:name="moe.shizuku.client.V3_SUPPORT"
             android:value="true" />
         <!-- Hasil merge manifest library AndroidX (Gradle menggabungkan
-             entri yang sama; ditulis eksplisit agar build manual setara). -->
+             entri yang sama; ditulis eksplisit agar build manual setara).
+             v4.0.3: EmojiCompatInitializer dan ProfileInstallerInitializer
+             DIHAPUS dari startup provider — app tidak memakai EmojiCompat
+             maupun profile installer, dan keduanya berjalan sebelum
+             activity (jalur FC yang tidak bisa ditangkap crash handler).
+             tools:node="remove" membuat manifest merger Gradle membuang
+             meta-data bawaan library; pada build manual meta-data tanpa
+             android:value dilewati AppInitializer (terverifikasi dari
+             bytecode startup-runtime 1.1.1: hanya value persis
+             "androidx.startup" yang diinisialisasi).
+             ProcessLifecycleInitializer dipertahankan: dibutuhkan
+             lifecycle/AppCompat. -->
         <provider
             android:name="androidx.startup.InitializationProvider"
             android:authorities="id.jek.museng.androidx-startup"
@@ -78,13 +89,13 @@
             tools:node="merge">
             <meta-data
                 android:name="androidx.emoji2.text.EmojiCompatInitializer"
-                android:value="androidx.startup" />
+                tools:node="remove" />
             <meta-data
                 android:name="androidx.lifecycle.ProcessLifecycleInitializer"
                 android:value="androidx.startup" />
             <meta-data
                 android:name="androidx.profileinstaller.ProfileInstallerInitializer"
-                android:value="androidx.startup" />
+                tools:node="remove" />
         </provider>
         <receiver
             android:name="androidx.profileinstaller.ProfileInstallReceiver"

@@ -1,4 +1,4 @@
-# My Muses v4.0.2
+# My Muses v4.0.3
 
 Manajer multi-akun Muse untuk Android. Tiap akun punya tab WebView dengan
 sesi login terisolasi, jadi pindah akun tidak perlu login ulang.
@@ -29,6 +29,23 @@ Karena package berbeda, akun perlu login sekali lagi di app ini.
   (bisa diatur 1–5), sisanya dilepas dari RAM (sesi tetap tersimpan).
   Tab hangat tetap terpasang di belakang UI supaya Muse yang sedang bekerja
   di akun lain tidak berhenti.
+- **Anti FC-buta (v4.0.3):** v4.0.2 masih force close di HP tanpa
+  jejak. Sekarang crash handler dipasang sedini mungkin
+  (`attachBaseContext`) dan menulis stack trace ke file internal;
+  launch berikutnya menampilkan layar error sederhana (view Android
+  polos, bukan Material) berisi stack trace yang bisa disalin
+  (tombol **Salin stack trace**), **Coba lagi**, dan **Bersihkan
+  data tampilan** (hanya tema/wallpaper/keep-alive; akun, PIN, dan
+  sesi tidak disentuh). Badan `onCreate`, `render()`, dan layar PIN
+  juga dibungkus try/catch menuju layar error yang sama. Semua
+  getter `SharedPreferences` di `Store` aman dari `ClassCastException`
+  data lama (kembali ke default). `KeepAliveService`/`FloatingService`
+  memanggil `startForeground` pertama dan `stopSelf` bila gagal,
+  bukan membunuh proses. `EmojiCompatInitializer` dan
+  `ProfileInstallerInitializer` dihapus dari startup provider
+  (`ProcessLifecycleInitializer` dipertahankan). Build manual
+  menghapus semua `classes*.dex` lama dan menjalankan verifikasi
+  silang dex/resource/manifest (`tests/verify-apk.py`).
 - **Perbaikan FC startup (v4.0.2):** v4.0.1 force close saat dibuka karena `applyBarColors()` memanggil dirinya sendiri tanpa henti (StackOverflowError di onCreate). Rekursi dihapus dan start keep-alive diberi pengaman agar komponen opsional tidak menjatuhkan startup.
 - **Perbaikan unduhan lampiran (v4.0.1):** klik lampiran muse.ai tidak lagi dirender sebagai teks biner; blob dipertahankan bridge sebelum di-revoke halaman, URL file dialihkan ke DownloadManager dengan cookie sesi profil, APK bisa diunduh lewat konfirmasi eksplisit (tidak pernah dipasang otomatis), dan kegagalan unduhan menampilkan sebab + jalan keluar.
 - **Komponen standar Android (v4.0.0):** AndroidX AppCompat + Material 3
@@ -156,7 +173,7 @@ Karena package berbeda, akun perlu login sekali lagi di app ini.
 ## Build
 
 `./build-manual.sh` (javac + aapt2 + d8 + apksigner, tanpa Gradle daemon)
-menghasilkan `~/workspace/your_files/MyMuses-v4.0.2.apk`.
+menghasilkan `~/workspace/your_files/MyMuses-v4.0.3.apk` dan menjalankan `tests/verify-apk.py` di akhir build.
 Dependensi AndroidX/Material diunduh dari Maven resmi oleh
 `build-manual.py` (daftar pin hasil resolusi Gradle) dan resource
 library digabung `merge-res.py`, setara build Gradle/CI.

@@ -106,33 +106,56 @@ public class FloatingService extends Service {
     }
 
     @Override
+    public void onCreate() {
+        super.onCreate();
+        CrashLog.install(this);
+    }
+
+    @Override
     public IBinder onBind(Intent intent) {
         return null;
     }
 
     @Override
     public int onStartCommand(Intent intent, int flags, int startId) {
-        if (intent != null && ACTION_STOP.equals(intent.getAction())) {
-            stopSelf();
+        // v4.0.3: dibungkus menyeluruh. Service ini bisa di-restart
+        // sistem (START_STICKY) tanpa activity; exception di sini
+        // (Store/palette/bubble) tidak boleh membunuh proses, dan
+        // startForeground harus dicoba pertama supaya tidak kena
+        // ForegroundServiceDidNotStartInTime.
+        try {
+            if (intent != null && ACTION_STOP.equals(intent.getAction())) {
+                try { stopForeground(true); } catch (Throwable ignored) { }
+                stopSelf();
+                return START_NOT_STICKY;
+            }
+            if (bubble == null) {
+                if (!startForegroundNotification()) {
+                    stopSelf();
+                    return START_NOT_STICKY;
+                }
+                store = new Store(this);
+                pal = new Ui.Palette(store.themePreset(), 100);
+                selectedAccountId = store.lastAccountId();
+                showBubble();
+            }
+            return START_STICKY;
+        } catch (Throwable t) {
+            CrashLog.record(this, "FloatingService.onStartCommand", t);
+            try { stopSelf(); } catch (Throwable ignored) { }
             return START_NOT_STICKY;
         }
-        if (bubble == null) {
-            store = new Store(this);
-            pal = new Ui.Palette(store.themePreset(), 100);
-            selectedAccountId = store.lastAccountId();
-            startForegroundNotification();
-            showBubble();
-        }
-        return START_STICKY;
     }
 
     @Override
     public void onDestroy() {
-        handler.removeCallbacksAndMessages(null);
-        removeView(panel);
-        removeView(bubble);
-        panel = null;
-        bubble = null;
+        try {
+            handler.removeCallbacksAndMessages(null);
+            removeView(panel);
+            removeView(bubble);
+            panel = null;
+            bubble = null;
+        } catch (Throwable ignored) { }
         super.onDestroy();
     }
 
@@ -144,35 +167,39 @@ public class FloatingService extends Service {
         }
     }
 
-    private void startForegroundNotification() {
-        NotificationManager nm = (NotificationManager) getSystemService(NOTIFICATION_SERVICE);
-        if (nm != null) {
-            nm.createNotificationChannel(new NotificationChannel(
-                    "museng_floating", "Sesi mengambang",
-                    NotificationManager.IMPORTANCE_LOW));
-        }
-        Intent open = new Intent(this, MainActivity.class);
-        PendingIntent pi = PendingIntent.getActivity(this, 7, open,
-                PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_IMMUTABLE);
-        Notification notification = new Notification.Builder(this, "museng_floating")
-                .setSmallIcon(android.R.drawable.stat_notify_chat)
-                .setContentTitle("My Muses mengambang")
-                .setContentText("Ketuk bubble untuk pindah akun / kirim prompt")
-                .setContentIntent(pi)
-                .build();
+    /** false bila startForeground gagal total: pemanggil stopSelf
+     *  agar sistem tidak membunuh proses (FGS tidak pernah start). */
+    private boolean startForegroundNotification() {
         try {
-            if (Build.VERSION.SDK_INT >= 34) {
-                startForeground(42, notification,
-                        android.content.pm.ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE);
-            } else {
-                startForeground(42, notification);
+            NotificationManager nm = (NotificationManager) getSystemService(NOTIFICATION_SERVICE);
+            if (nm != null) {
+                nm.createNotificationChannel(new NotificationChannel(
+                        "museng_floating", "Sesi mengambang",
+                        NotificationManager.IMPORTANCE_LOW));
             }
+            Intent open = new Intent(this, MainActivity.class);
+            PendingIntent pi = PendingIntent.getActivity(this, 7, open,
+                    PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_IMMUTABLE);
+            Notification notification = new Notification.Builder(this, "museng_floating")
+                    .setSmallIcon(android.R.drawable.stat_notify_chat)
+                    .setContentTitle("My Muses mengambang")
+                    .setContentText("Ketuk bubble untuk pindah akun / kirim prompt")
+                    .setContentIntent(pi)
+                    .build();
+            if (Build.VERSION.SDK_INT >= 34) {
+                try {
+                    startForeground(42, notification,
+                            android.content.pm.ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE);
+                    return true;
+                } catch (Throwable t) {
+                    // OEM menolak tipe FGS: coba tanpa tipe di bawah.
+                }
+            }
+            startForeground(42, notification);
+            return true;
         } catch (Throwable t) {
-            // Some OEMs reject the FGS type; the bubble still works as a
-            // plain started service, just easier for the system to kill.
-            try {
-                startForeground(42, notification);
-            } catch (Throwable ignored) { }
+            CrashLog.record(this, "FloatingService.startForeground", t);
+            return false;
         }
     }
 

@@ -60,14 +60,18 @@ $BT/aapt2 link -o build-manual/base.apk -I $AJ \
   --java build-manual/gen \
   --extra-packages "$EXTRA_PACKAGES" \
   --min-sdk-version 29 --target-sdk-version 35 \
-  --version-code 402 --version-name 4.0.2 \
+  --version-code 403 --version-name 4.0.3 \
   build-manual/merged.zip
 
 CP=$(python3 -c "
 import json
 print(':'.join(d['jar'] for d in json.load(open('build-manual/deps-meta.json'))))")
-rm -rf build-manual/classes build-manual/app-classes.jar \
-  build-manual/classes.dex build-manual/classes2.dex
+# Hapus SEMUA dex lama (classes.dex, classes2.dex, ... classesN.dex):
+# sisa dex dari build sebelumnya yang ikut ter-zip bisa berisi class
+# basi yang menutupi class baru (v4.0.3).
+rm -rf build-manual/classes build-manual/app-classes.jar
+rm -f build-manual/classes*.dex build-manual/unsigned.apk \
+  build-manual/aligned.apk
 mkdir -p build-manual/classes
 find app/src/main/java build-manual/gen -name '*.java' > build-manual/sources.txt
 javac -encoding UTF-8 -source 17 -target 17 \
@@ -99,9 +103,13 @@ $BT/zipalign -f 4 build-manual/unsigned.apk build-manual/aligned.apk
   -storepass android -keypass android -alias androiddebugkey -keyalg RSA -keysize 2048 \
   -validity 10000 -dname 'CN=Android Debug,O=Android,C=US'
 mkdir -p "$HOME/workspace/your_files"
+APK="$HOME/workspace/your_files/MyMuses-v4.0.3.apk"
 $BT/apksigner sign --ks build-manual/debug.keystore --ks-pass pass:android \
-  --key-pass pass:android --out "$HOME/workspace/your_files/MyMuses-v4.0.2.apk" \
+  --key-pass pass:android --out "$APK" \
   build-manual/aligned.apk
-$BT/apksigner verify --print-certs "$HOME/workspace/your_files/MyMuses-v4.0.2.apk" | head -n 3
-ls -lh "$HOME/workspace/your_files/MyMuses-v4.0.2.apk"
+$BT/apksigner verify --print-certs "$APK" | head -n 3
+# Verifikasi silang dex/resource/manifest: gagal build bila ada
+# referensi class/resource yang hilang atau initializer terlarang.
+python3 tests/verify-apk.py "$APK"
+ls -lh "$APK"
 echo BUILD_OK

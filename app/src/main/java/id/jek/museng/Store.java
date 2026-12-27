@@ -168,6 +168,36 @@ public final class Store {
         load();
     }
 
+    // ---- Getter prefs aman ClassCast (v4.0.3) ----
+    // Data lama / hasil impor / versi lain bisa menyimpan tipe yang
+    // berbeda untuk kunci yang sama (mis. themePreset sebagai String).
+    // SharedPreferences.getInt/getBoolean/getString melempar
+    // ClassCastException untuk itu, dan getter seperti themePreset()
+    // dipanggil di baris-baris pertama onCreate: satu kunci rusak =
+    // FC startup buta. Helper ini menangkapnya dan mengembalikan
+    // default, jadi kunci rusak hanya kehilangan nilainya sendiri.
+    private int safeInt(String key, int def) {
+        try { return prefs.getInt(key, def); }
+        catch (ClassCastException e) { return def; }
+    }
+
+    private long safeLong(String key, long def) {
+        try { return prefs.getLong(key, def); }
+        catch (ClassCastException e) { return def; }
+    }
+
+    private boolean safeBoolean(String key, boolean def) {
+        try { return prefs.getBoolean(key, def); }
+        catch (ClassCastException e) { return def; }
+    }
+
+    private String safeString(String key, String def) {
+        try {
+            String v = prefs.getString(key, def);
+            return v == null ? def : v;
+        } catch (ClassCastException e) { return def; }
+    }
+
     /** Re-read accounts/prompts from prefs. MainActivity calls this
      *  on resume and the bubble before saving, so the two processes'
      *  views (same process, two Store instances) cannot desync and
@@ -180,7 +210,7 @@ public final class Store {
         accounts.clear();
         prompts.clear();
         try {
-            JSONArray arr = new JSONArray(prefs.getString("accounts", "[]"));
+            JSONArray arr = new JSONArray(safeString("accounts", "[]"));
             for (int i = 0; i < arr.length() && accounts.size() < 50; i++) {
                 // Skip one broken item, keep the rest (M17).
                 try {
@@ -189,16 +219,16 @@ public final class Store {
                     Account a = Account.fromJson(o);
                     if (byId(a.id) != null) continue;
                     if (!o.has("autoApprove")) {
-                        a.autoApprove = prefs.getBoolean("autoApprove", false);
-                        a.autoApproveMode = prefs.getString("autoApproveMode", "once");
-                        a.guardSensitive = prefs.getBoolean("guardSensitive", true);
+                        a.autoApprove = safeBoolean("autoApprove", false);
+                        a.autoApproveMode = safeString("autoApproveMode", "once");
+                        a.guardSensitive = safeBoolean("guardSensitive", true);
                     }
                     accounts.add(a);
                 } catch (Exception ignored) { }
             }
         } catch (Exception ignored) { }
         try {
-            JSONArray arr = new JSONArray(prefs.getString("prompts", "[]"));
+            JSONArray arr = new JSONArray(safeString("prompts", "[]"));
             for (int i = 0; i < arr.length() && prompts.size() < 200; i++) {
                 try {
                     JSONObject o = arr.optJSONObject(i);
@@ -206,7 +236,7 @@ public final class Store {
                 } catch (Exception ignored) { }
             }
         } catch (Exception ignored) { }
-        if (prompts.isEmpty() && !prefs.getBoolean("promptsSeeded", false)) {
+        if (prompts.isEmpty() && !safeBoolean("promptsSeeded", false)) {
             seedPrompts();
             prefs.edit().putBoolean("promptsSeeded", true).apply();
             savePrompts();
@@ -273,20 +303,20 @@ public final class Store {
     }
 
     // ---- Settings ----
-    public boolean autoApprove() { return prefs.getBoolean("autoApprove", false); }
+    public boolean autoApprove() { return safeBoolean("autoApprove", false); }
     public void setAutoApprove(boolean v) { prefs.edit().putBoolean("autoApprove", v).apply(); }
 
     /** "once" (default, safest) or "always". */
-    public String autoApproveMode() { return prefs.getString("autoApproveMode", "once"); }
+    public String autoApproveMode() { return safeString("autoApproveMode", "once"); }
     public void setAutoApproveMode(String v) { prefs.edit().putString("autoApproveMode", v).apply(); }
 
-    public boolean guardSensitive() { return prefs.getBoolean("guardSensitive", true); }
+    public boolean guardSensitive() { return safeBoolean("guardSensitive", true); }
     public void setGuardSensitive(boolean v) { prefs.edit().putBoolean("guardSensitive", v).apply(); }
 
-    public int autoApproveCount() { return prefs.getInt("autoApproveCount", 0); }
+    public int autoApproveCount() { return safeInt("autoApproveCount", 0); }
     public int bumpAutoApproveCount() { return bumpCounter("autoApproveCount"); }
 
-    public int counter(String key) { return prefs.getInt(key, 0); }
+    public int counter(String key) { return safeInt(key, 0); }
     public int bumpCounter(String key) {
         int n = Math.min(999_999, counter(key) + 1);
         prefs.edit().putInt(key, n).apply();
@@ -301,16 +331,16 @@ public final class Store {
 
     // Defaults applied to newly added accounts (existing accounts keep theirs).
     public String defaultAutoChoiceMode() {
-        return prefs.getString("defaultAutoChoiceMode", "off");
+        return safeString("defaultAutoChoiceMode", "off");
     }
     public void setDefaultAutoChoiceMode(String v) {
         prefs.edit().putString("defaultAutoChoiceMode", v).apply();
     }
-    public boolean defaultAutoContinue() { return prefs.getBoolean("defaultAutoContinue", false); }
+    public boolean defaultAutoContinue() { return safeBoolean("defaultAutoContinue", false); }
     public void setDefaultAutoContinue(boolean v) {
         prefs.edit().putBoolean("defaultAutoContinue", v).apply();
     }
-    public boolean defaultAutoRetry() { return prefs.getBoolean("defaultAutoRetry", false); }
+    public boolean defaultAutoRetry() { return safeBoolean("defaultAutoRetry", false); }
     public void setDefaultAutoRetry(boolean v) {
         prefs.edit().putBoolean("defaultAutoRetry", v).apply();
     }
@@ -329,25 +359,25 @@ public final class Store {
     }
 
     /** External links: "browser" (default) or "inside" (overlay tab). */
-    public String externalLinkMode() { return prefs.getString("externalLinkMode", "browser"); }
+    public String externalLinkMode() { return safeString("externalLinkMode", "browser"); }
     public void setExternalLinkMode(String v) { prefs.edit().putString("externalLinkMode", v).apply(); }
 
-    public int maxWarmTabs() { return clamp(prefs.getInt("maxWarmTabs", 3), 1, 5); }
+    public int maxWarmTabs() { return clamp(safeInt("maxWarmTabs", 3), 1, 5); }
     public void setMaxWarmTabs(int v) {
         prefs.edit().putInt("maxWarmTabs", clamp(v, 1, 5)).apply();
     }
 
-    public boolean notifyDone() { return prefs.getBoolean("notifyDone", true); }
+    public boolean notifyDone() { return safeBoolean("notifyDone", true); }
     public void setNotifyDone(boolean v) { prefs.edit().putBoolean("notifyDone", v).apply(); }
 
     /** "system" | "dark" | "light" */
-    public String themeMode() { return prefs.getString("themeMode", "system"); }
+    public String themeMode() { return safeString("themeMode", "system"); }
     public void setThemeMode(String v) { prefs.edit().putString("themeMode", v).apply(); }
 
-    public boolean secureScreen() { return prefs.getBoolean("secureScreen", false); }
+    public boolean secureScreen() { return safeBoolean("secureScreen", false); }
     public void setSecureScreen(boolean v) { prefs.edit().putBoolean("secureScreen", v).apply(); }
 
-    public String lastAccountId() { return prefs.getString("lastAccountId", null); }
+    public String lastAccountId() { return safeString("lastAccountId", null); }
     public void setLastAccountId(String id) {
         if (id == null) prefs.edit().remove("lastAccountId").apply();
         else prefs.edit().putString("lastAccountId", id).apply();
@@ -361,12 +391,12 @@ public final class Store {
     }
     public boolean pinCurrentlyLocked() {
         if (!hasPin()) return false;
-        return System.currentTimeMillis() > prefs.getLong("pinUnlockValidUntil", 0);
+        return System.currentTimeMillis() > safeLong("pinUnlockValidUntil", 0);
     }
 
     // ---- Fallback-mode live cookie owner (H5) ----
     public String liveCookieOwnerId() {
-        return prefs.getString("liveCookieOwnerId", null);
+        return safeString("liveCookieOwnerId", null);
     }
     public void setLiveCookieOwnerId(String id) {
         if (id == null) prefs.edit().remove("liveCookieOwnerId").apply();
@@ -376,7 +406,7 @@ public final class Store {
     // ---- Theme & wallpaper ----
     public int themePreset() {
         if (prefs.contains("themePreset")) {
-            return clamp(prefs.getInt("themePreset", 0), 0, 4);
+            return clamp(safeInt("themePreset", 0), 0, 4);
         }
         return "light".equals(themeMode()) ? 4 : 0;
     }
@@ -386,20 +416,20 @@ public final class Store {
 
     /** UI opacity over the wallpaper, 40-100 (%). */
     public int wallpaperAlpha() {
-        return clamp(prefs.getInt("wallpaperAlpha", 92), 40, 100);
+        return clamp(safeInt("wallpaperAlpha", 92), 40, 100);
     }
     public void setWallpaperAlpha(int v) {
         prefs.edit().putInt("wallpaperAlpha", clamp(v, 40, 100)).apply();
     }
 
-    public boolean wallpaperBlur() { return prefs.getBoolean("wallpaperBlur", true); }
+    public boolean wallpaperBlur() { return safeBoolean("wallpaperBlur", true); }
     public void setWallpaperBlur(boolean v) { prefs.edit().putBoolean("wallpaperBlur", v).apply(); }
 
     // ---- Global proxy (all accounts, unless an account overrides) ----
-    public boolean globalProxyEnabled() { return prefs.getBoolean("globalProxyEnabled", false); }
-    public String globalProxyScheme() { return prefs.getString("globalProxyScheme", "http"); }
-    public String globalProxyHost() { return prefs.getString("globalProxyHost", ""); }
-    public int globalProxyPort() { return prefs.getInt("globalProxyPort", 0); }
+    public boolean globalProxyEnabled() { return safeBoolean("globalProxyEnabled", false); }
+    public String globalProxyScheme() { return safeString("globalProxyScheme", "http"); }
+    public String globalProxyHost() { return safeString("globalProxyHost", ""); }
+    public int globalProxyPort() { return safeInt("globalProxyPort", 0); }
     public void setGlobalProxy(boolean enabled, String scheme, String host, int port) {
         prefs.edit().putBoolean("globalProxyEnabled",
                         enabled && isValidProxyHost(host) && port > 0)
@@ -414,7 +444,7 @@ public final class Store {
         prefs.edit().putString("runtime_" + accountId, botState).apply();
     }
     public String runtimeStatus(String accountId) {
-        return prefs.getString("runtime_" + accountId, "idle");
+        return safeString("runtime_" + accountId, "idle");
     }
 
     /** Remove every per-account pref key (runtime status, open
@@ -441,9 +471,9 @@ public final class Store {
         String day = fmt.format(new java.util.Date());
         String key = "opens_" + accountId + "_" + day;
         SharedPreferences.Editor ed = prefs.edit()
-                .putInt(key, Math.min(999_999, prefs.getInt(key, 0) + 1))
+                .putInt(key, Math.min(999_999, safeInt(key, 0) + 1))
                 .putInt("opens_total_" + accountId, Math.min(999_999,
-                        prefs.getInt("opens_total_" + accountId, 0) + 1));
+                        safeInt("opens_total_" + accountId, 0) + 1));
         // Prune opens_* day keys older than 30 days (M18) so the
         // prefs file does not grow one key per account per day forever.
         java.util.Calendar cal = java.util.Calendar.getInstance();
@@ -459,7 +489,7 @@ public final class Store {
         ed.apply();
     }
     public int totalOpens(String accountId) {
-        return prefs.getInt("opens_total_" + accountId, 0);
+        return safeInt("opens_total_" + accountId, 0);
     }
     public int opensLast7Days(String accountId) {
         int total = 0;
@@ -467,19 +497,25 @@ public final class Store {
         java.text.SimpleDateFormat fmt =
                 new java.text.SimpleDateFormat("yyyyMMdd", java.util.Locale.US);
         for (int i = 0; i < 7; i++) {
-            total += prefs.getInt("opens_" + accountId + "_" + fmt.format(cal.getTime()), 0);
+            total += safeInt("opens_" + accountId + "_" + fmt.format(cal.getTime()), 0);
             cal.add(java.util.Calendar.DAY_OF_YEAR, -1);
         }
         return total;
     }
 
-    public boolean keepAlive() { return prefs.getBoolean("keepAlive", false); }
+    public boolean keepAlive() { return safeBoolean("keepAlive", false); }
     public void setKeepAlive(boolean v) { prefs.edit().putBoolean("keepAlive", v).apply(); }
 
     // ---- PIN lock (PBKDF2-HMAC-SHA256, persistent backoff; M7) ----
     private static final int PIN_KDF_ITERATIONS = 210_000;
 
-    public boolean hasPin() { return prefs.contains("pinHash"); }
+    public boolean hasPin() {
+        // contains() saja tidak cukup: pinHash bertipe salah dari data
+        // lama akan membuat layar PIN tampil tapi checkPin selalu
+        // gagal. Hash kosong/rusak = tidak ada PIN yang bisa dicek.
+        return prefs.contains("pinHash")
+                && !safeString("pinHash", "").isEmpty();
+    }
 
     /** Returns false (and stores nothing) if hashing failed: an
      *  empty hash must never be persisted as a PIN. */
@@ -505,14 +541,14 @@ public final class Store {
 
     /** Milliseconds until PIN entry is allowed again (0 = allowed). */
     public long pinLockRemainingMs() {
-        long until = prefs.getLong("pinLockUntil", 0);
+        long until = safeLong("pinLockUntil", 0);
         return Math.max(0, until - System.currentTimeMillis());
     }
 
     public boolean checkPin(String pin) {
         if (pinLockRemainingMs() > 0) return false;
-        String saltHex = prefs.getString("pinSalt", "");
-        String expected = prefs.getString("pinHash", "");
+        String saltHex = safeString("pinSalt", "");
+        String expected = safeString("pinHash", "");
         if (expected.isEmpty() || saltHex.isEmpty()) {
             return false; // fail closed (was fail-open)
         }
@@ -522,7 +558,7 @@ public final class Store {
         } catch (Exception e) {
             return false;
         }
-        boolean legacy = prefs.getInt("pinKdf", 1) < 2;
+        boolean legacy = safeInt("pinKdf", 1) < 2;
         String actual = legacy ? hashPinLegacy(pin, salt)
                 : hashPinPbkdf2(pin, salt);
         boolean ok = MessageDigest.isEqual(
@@ -533,7 +569,7 @@ public final class Store {
             if (legacy) setPin(pin); // upgrade KDF transparently
             return true;
         }
-        int fails = prefs.getInt("pinFailCount", 0) + 1;
+        int fails = safeInt("pinFailCount", 0) + 1;
         SharedPreferences.Editor ed = prefs.edit().putInt("pinFailCount", fails);
         if (fails >= 5) {
             // 30s, 60s, 120s, ... capped at 15 minutes. Persisted, so

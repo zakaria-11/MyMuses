@@ -42,10 +42,12 @@ import android.webkit.WebResourceRequest;
 import android.webkit.WebSettings;
 import android.webkit.WebView;
 import android.webkit.WebViewClient;
+import android.widget.Button;
 import android.widget.FrameLayout;
 import android.widget.LinearLayout;
 import android.widget.ImageView;
 import android.widget.RadioGroup;
+import android.widget.ScrollView;
 import android.widget.TextView;
 import android.widget.Toast;
 
@@ -235,6 +237,9 @@ public class MainActivity extends AppCompatActivity {
     private boolean appInForeground = true;
     private long backgroundedAt = 0;
     private boolean locked = false;
+    // Layar error polos sedang tampil (v4.0.3): render/lifecycle
+    // normal tidak boleh jalan di atasnya.
+    private boolean crashScreenShown = false;
 
     private final Handler handler = new Handler(Looper.getMainLooper());
 
@@ -243,8 +248,35 @@ public class MainActivity extends AppCompatActivity {
     // ------------------------------------------------------------------
 
     @Override
+    protected void attachBaseContext(Context newBase) {
+        // Sedini mungkin: handler dipasang sebelum onCreate, jadi
+        // crash di thread mana pun setelah ini tercatat ke file dan
+        // ditampilkan pada launch berikutnya (CrashLog).
+        CrashLog.install(newBase);
+        super.attachBaseContext(newBase);
+    }
+
+    @Override
     protected void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
+        // Crash dari sesi sebelumnya yang belum ditangani: tampilkan
+        // stack trace-nya dulu, jangan langsung ulangi startup yang
+        // sama dan FC buta lagi. Pengguna memilih Coba lagi /
+        // Bersihkan data tampilan dari layar error.
+        String pendingCrash = CrashLog.pending(this);
+        if (pendingCrash != null) {
+            showCrashScreen(pendingCrash);
+            return;
+        }
+        try {
+            onCreateInternal(savedInstanceState);
+        } catch (Throwable t) {
+            CrashLog.record(this, "MainActivity.onCreate", t);
+            showCrashScreen(CrashLog.format("MainActivity.onCreate", t));
+        }
+    }
+
+    private void onCreateInternal(Bundle savedInstanceState) {
         store = new Store(this);
         team = new TeamData(this);
         pal = new Ui.Palette(store.themePreset(), store.wallpaperAlpha());
@@ -300,6 +332,108 @@ public class MainActivity extends AppCompatActivity {
         } catch (Throwable ignored) { }
     }
 
+    /**
+     * Layar error sederhana (v4.0.3) dari view Android polos saja —
+     * tanpa Material/AppCompat widget, tanpa palette/tema aplikasi —
+     * supaya tetap bisa tampil justru ketika konstruksi layar normal
+     * yang gagal. Menggantikan seluruh content view, jadi konten
+     * terkunci PIN tidak pernah ikut terlihat.
+     */
+    private void showCrashScreen(String trace) {
+        crashScreenShown = true;
+        final String text = trace == null ? "(tidak ada stack trace)" : trace;
+        try {
+            float density = getResources().getDisplayMetrics().density;
+            int pad = (int) (16 * density);
+            LinearLayout col = new LinearLayout(this);
+            col.setOrientation(LinearLayout.VERTICAL);
+            col.setBackgroundColor(Color.WHITE);
+            col.setPadding(pad, pad, pad, pad);
+
+            TextView title = new TextView(this);
+            title.setText("My Muses mengalami error");
+            title.setTextSize(20);
+            title.setTextColor(Color.BLACK);
+            col.addView(title);
+
+            TextView sub = new TextView(this);
+            sub.setText("Detail teknis di bawah ini membantu perbaikan. "
+                    + "Ketuk Salin lalu kirimkan teksnya. Akun dan sesi "
+                    + "login tidak dihapus oleh tombol mana pun di sini.");
+            sub.setTextSize(14);
+            sub.setTextColor(Color.DKGRAY);
+            sub.setPadding(0, pad / 2, 0, pad / 2);
+            col.addView(sub);
+
+            TextView body = new TextView(this);
+            body.setText(text);
+            body.setTextSize(11);
+            body.setTextColor(Color.BLACK);
+            body.setTypeface(android.graphics.Typeface.MONOSPACE);
+            body.setTextIsSelectable(true);
+            ScrollView scroll = new ScrollView(this);
+            scroll.addView(body);
+            col.addView(scroll, new LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f));
+
+            Button copy = new Button(this);
+            copy.setText("Salin stack trace");
+            copy.setOnClickListener(v -> {
+                try {
+                    ClipboardManager cm = (ClipboardManager)
+                            getSystemService(CLIPBOARD_SERVICE);
+                    if (cm != null) {
+                        cm.setPrimaryClip(ClipData.newPlainText(
+                                "My Muses crash log", text));
+                    }
+                    Toast.makeText(this, "Stack trace tersalin",
+                            Toast.LENGTH_SHORT).show();
+                } catch (Throwable ignored) { }
+            });
+            col.addView(copy);
+
+            Button retry = new Button(this);
+            retry.setText("Coba lagi");
+            retry.setOnClickListener(v -> {
+                CrashLog.clear(this);
+                recreate();
+            });
+            col.addView(retry);
+
+            Button clean = new Button(this);
+            clean.setText("Bersihkan data tampilan, lalu coba lagi");
+            clean.setOnClickListener(v -> {
+                clearDisplayData();
+                CrashLog.clear(this);
+                recreate();
+            });
+            col.addView(clean);
+
+            setContentView(col);
+        } catch (Throwable t) {
+            // Layar error polos pun gagal: jejak tetap ada di file
+            // untuk launch berikutnya; jangan lempar crash baru.
+            CrashLog.record(this, "showCrashScreen", t);
+        }
+    }
+
+    /** Hanya data tampilan + keep-alive: tema, wallpaper, transparansi.
+     *  Akun, PIN, prompt, cookie/sesi tidak disentuh. */
+    private void clearDisplayData() {
+        try {
+            getSharedPreferences("museng", MODE_PRIVATE).edit()
+                    .remove("themePreset")
+                    .remove("themeMode")
+                    .remove("wallpaperAlpha")
+                    .remove("wallpaperBlur")
+                    .putBoolean("keepAlive", false)
+                    .apply();
+        } catch (Throwable ignored) { }
+        try {
+            new File(getFilesDir(), "wallpaper.jpg").delete();
+        } catch (Throwable ignored) { }
+    }
+
     private void startKeepAlive() {
         Intent intent = new Intent(this, KeepAliveService.class);
         if (Build.VERSION.SDK_INT >= 26) startForegroundService(intent);
@@ -319,6 +453,7 @@ public class MainActivity extends AppCompatActivity {
     @Override
     public void onTrimMemory(int level) {
         super.onTrimMemory(level);
+        if (store == null) return;
         if (level < android.content.ComponentCallbacks2.TRIM_MEMORY_RUNNING_LOW) return;
         List<String> toDrop = new ArrayList<>();
         for (String id : pool.keySet()) {
@@ -379,6 +514,7 @@ public class MainActivity extends AppCompatActivity {
     protected void onNewIntent(Intent intent) {
         super.onNewIntent(intent);
         setIntent(intent);
+        if (crashScreenShown || store == null) return;
         handleOpenIntent(intent);
     }
 
@@ -525,6 +661,7 @@ public class MainActivity extends AppCompatActivity {
     @Override
     protected void onResume() {
         super.onResume();
+        if (crashScreenShown || store == null) return;
         appInForeground = true;
         // H2: the bubble may have toggled automation / edited
         // accounts while we were away; reload before any save here
@@ -578,6 +715,7 @@ public class MainActivity extends AppCompatActivity {
     @Override
     protected void onPause() {
         super.onPause();
+        if (crashScreenShown || store == null) return;
         appInForeground = false;
         handler.removeCallbacks(pinGraceRefresh);
         backgroundedAt = System.currentTimeMillis();
@@ -641,6 +779,7 @@ public class MainActivity extends AppCompatActivity {
 
     @Override
     public void onBackPressed() {
+        if (crashScreenShown) { finish(); return; }
         if (locked) return;
         if (overlayRoot != null) {
             if (overlayWebView != null && overlayWebView.canGoBack()) {
@@ -674,6 +813,19 @@ public class MainActivity extends AppCompatActivity {
     // ------------------------------------------------------------------
 
     private void render() {
+        if (crashScreenShown) return;
+        try {
+            renderInternal();
+        } catch (Throwable t) {
+            // Konstruksi layar (Material/RecyclerView/dll) gagal:
+            // catat dan tampilkan layar error polos, jangan FC buta
+            // dan jangan ditelan diam-diam tanpa jejak.
+            CrashLog.record(this, "render/" + screen, t);
+            showCrashScreen(CrashLog.format("render/" + screen, t));
+        }
+    }
+
+    private void renderInternal() {
         if (isFinishing() || isDestroyed()) return;
         // A full re-render replaces any overlay tab (but never the
         // PIN lock); its ephemeral profile is deleted too (H8).
@@ -966,6 +1118,21 @@ public class MainActivity extends AppCompatActivity {
     // ------------------------------------------------------------------
 
     private void showLockScreen() {
+        if (crashScreenShown) return;
+        try {
+            showLockScreenInternal();
+        } catch (Throwable t) {
+            // Layar PIN gagal dibangun: layar error polos menggantikan
+            // seluruh konten, jadi akun tetap tidak terlihat (PIN
+            // tidak dilewati) dan sebabnya tercatat.
+            locked = true;
+            lockRoot = null;
+            CrashLog.record(this, "showLockScreen", t);
+            showCrashScreen(CrashLog.format("showLockScreen", t));
+        }
+    }
+
+    private void showLockScreenInternal() {
         if (lockRoot != null) return;
         FrameLayout lock = new FrameLayout(this);
         lock.setBackgroundColor(pal.bg);
@@ -2280,7 +2447,7 @@ public class MainActivity extends AppCompatActivity {
 
         LinearLayout updateRow = Ui.row(this);
         updateRow.setPadding(0, Ui.dp(this, 14), 0, 0);
-        updateRow.addView(Ui.text(this, "Versi terpasang: 4.0.2", 14, pal.text, false),
+        updateRow.addView(Ui.text(this, "Versi terpasang: 4.0.3", 14, pal.text, false),
                 Ui.weight());
         MaterialButton updateBtn = ghostButton("Cek update");
         updateBtn.setOnClickListener(v -> checkForUpdate());
@@ -2399,7 +2566,7 @@ public class MainActivity extends AppCompatActivity {
         col.addView(backupCard);
 
         TextView about = Ui.text(this,
-                "My Muses v4.0.2 · "
+                "My Muses v4.0.3 · "
                         + (multiProfile ? "isolasi MULTI_PROFILE aktif"
                                         : "mode kompatibilitas cookie terenkripsi")
                         + "\nApp ini membuka muse.ai di WebView per akun; "
@@ -2765,7 +2932,7 @@ public class MainActivity extends AppCompatActivity {
         }).start();
     }
 
-    private static final String CURRENT_VERSION = "4.0.2";
+    private static final String CURRENT_VERSION = "4.0.3";
 
     private void checkForUpdate() {
         if (updateCheckInFlight) {
