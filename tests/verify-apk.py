@@ -181,6 +181,11 @@ def main():
             if descriptor(full) not in defined:
                 fail("komponen manifest %s %s tidak ada di dex"
                      % (element, full))
+        if element == "meta-data" and "value" not in attrs \
+                and "resource" not in attrs:
+            # PackageParser Android menolak APK ini saat install
+            # ("mengurai paket"); aapt2 tidak menangkapnya (v4.0.3).
+            fail("meta-data %s tanpa android:value/resource" % name)
         if element == "meta-data" and attrs.get("value") == "androidx.startup":
             active_initializers.append(name)
             if descriptor(name) not in defined:

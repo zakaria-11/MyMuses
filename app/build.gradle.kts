@@ -10,8 +10,8 @@ android {
         applicationId = "id.jek.museng"
         minSdk = 29
         targetSdk = 35
-        versionCode = 403
-        versionName = "4.0.3"
+        versionCode = 404
+        versionName = "4.0.4"
     }
 
     buildTypes {
