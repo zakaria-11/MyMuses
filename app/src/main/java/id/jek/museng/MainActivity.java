@@ -294,7 +294,10 @@ public class MainActivity extends AppCompatActivity {
         render();
         if (locked) showLockScreen();
         handleOpenIntent(getIntent());
-        if (store.keepAlive()) startKeepAlive();
+        // Komponen opsional tidak boleh menjatuhkan startup.
+        try {
+            if (store.keepAlive()) startKeepAlive();
+        } catch (Throwable ignored) { }
     }
 
     private void startKeepAlive() {
@@ -787,7 +790,8 @@ public class MainActivity extends AppCompatActivity {
     }
 
     private void applyBarColors() {
-        applyBarColors();
+        // v4.0.2 FC: baris pertama metode ini memanggil dirinya
+        // sendiri tanpa henti (StackOverflowError di onCreate).
         if (bottomNav != null) styleBottomNav(bottomNav);
         WindowInsetsControllerCompat controller =
                 WindowCompat.getInsetsController(getWindow(), getWindow().getDecorView());
@@ -2276,7 +2280,7 @@ public class MainActivity extends AppCompatActivity {
 
         LinearLayout updateRow = Ui.row(this);
         updateRow.setPadding(0, Ui.dp(this, 14), 0, 0);
-        updateRow.addView(Ui.text(this, "Versi terpasang: 4.0.1", 14, pal.text, false),
+        updateRow.addView(Ui.text(this, "Versi terpasang: 4.0.2", 14, pal.text, false),
                 Ui.weight());
         MaterialButton updateBtn = ghostButton("Cek update");
         updateBtn.setOnClickListener(v -> checkForUpdate());
@@ -2395,7 +2399,7 @@ public class MainActivity extends AppCompatActivity {
         col.addView(backupCard);
 
         TextView about = Ui.text(this,
-                "My Muses v4.0.1 · "
+                "My Muses v4.0.2 · "
                         + (multiProfile ? "isolasi MULTI_PROFILE aktif"
                                         : "mode kompatibilitas cookie terenkripsi")
                         + "\nApp ini membuka muse.ai di WebView per akun; "
@@ -2761,7 +2765,7 @@ public class MainActivity extends AppCompatActivity {
         }).start();
     }
 
-    private static final String CURRENT_VERSION = "4.0.1";
+    private static final String CURRENT_VERSION = "4.0.2";
 
     private void checkForUpdate() {
         if (updateCheckInFlight) {

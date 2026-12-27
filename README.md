@@ -1,4 +1,4 @@
-# My Muses v4.0.1
+# My Muses v4.0.2
 
 Manajer multi-akun Muse untuk Android. Tiap akun punya tab WebView dengan
 sesi login terisolasi, jadi pindah akun tidak perlu login ulang.
@@ -29,6 +29,7 @@ Karena package berbeda, akun perlu login sekali lagi di app ini.
   (bisa diatur 1–5), sisanya dilepas dari RAM (sesi tetap tersimpan).
   Tab hangat tetap terpasang di belakang UI supaya Muse yang sedang bekerja
   di akun lain tidak berhenti.
+- **Perbaikan FC startup (v4.0.2):** v4.0.1 force close saat dibuka karena `applyBarColors()` memanggil dirinya sendiri tanpa henti (StackOverflowError di onCreate). Rekursi dihapus dan start keep-alive diberi pengaman agar komponen opsional tidak menjatuhkan startup.
 - **Perbaikan unduhan lampiran (v4.0.1):** klik lampiran muse.ai tidak lagi dirender sebagai teks biner; blob dipertahankan bridge sebelum di-revoke halaman, URL file dialihkan ke DownloadManager dengan cookie sesi profil, APK bisa diunduh lewat konfirmasi eksplisit (tidak pernah dipasang otomatis), dan kegagalan unduhan menampilkan sebab + jalan keluar.
 - **Komponen standar Android (v4.0.0):** AndroidX AppCompat + Material 3
   (MaterialButton, MaterialCardView, SwitchMaterial, dialog Material,
@@ -155,7 +156,7 @@ Karena package berbeda, akun perlu login sekali lagi di app ini.
 ## Build
 
 `./build-manual.sh` (javac + aapt2 + d8 + apksigner, tanpa Gradle daemon)
-menghasilkan `~/workspace/your_files/MyMuses-v4.0.1.apk`.
+menghasilkan `~/workspace/your_files/MyMuses-v4.0.2.apk`.
 Dependensi AndroidX/Material diunduh dari Maven resmi oleh
 `build-manual.py` (daftar pin hasil resolusi Gradle) dan resource
 library digabung `merge-res.py`, setara build Gradle/CI.

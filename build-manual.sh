@@ -60,7 +60,7 @@ $BT/aapt2 link -o build-manual/base.apk -I $AJ \
   --java build-manual/gen \
   --extra-packages "$EXTRA_PACKAGES" \
   --min-sdk-version 29 --target-sdk-version 35 \
-  --version-code 401 --version-name 4.0.1 \
+  --version-code 402 --version-name 4.0.2 \
   build-manual/merged.zip
 
 CP=$(python3 -c "
@@ -100,8 +100,8 @@ $BT/zipalign -f 4 build-manual/unsigned.apk build-manual/aligned.apk
   -validity 10000 -dname 'CN=Android Debug,O=Android,C=US'
 mkdir -p "$HOME/workspace/your_files"
 $BT/apksigner sign --ks build-manual/debug.keystore --ks-pass pass:android \
-  --key-pass pass:android --out "$HOME/workspace/your_files/MyMuses-v4.0.1.apk" \
+  --key-pass pass:android --out "$HOME/workspace/your_files/MyMuses-v4.0.2.apk" \
   build-manual/aligned.apk
-$BT/apksigner verify --print-certs "$HOME/workspace/your_files/MyMuses-v4.0.1.apk" | head -n 3
-ls -lh "$HOME/workspace/your_files/MyMuses-v4.0.1.apk"
+$BT/apksigner verify --print-certs "$HOME/workspace/your_files/MyMuses-v4.0.2.apk" | head -n 3
+ls -lh "$HOME/workspace/your_files/MyMuses-v4.0.2.apk"
 echo BUILD_OK
